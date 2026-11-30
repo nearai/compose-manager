@@ -4,7 +4,7 @@ set -euo pipefail
 # ── Configuration (all from environment) ─────────────────────────────
 
 IMAGE_REPO="${COMPOSE_MANAGER_IMAGE_REPO:?COMPOSE_MANAGER_IMAGE_REPO is required}"
-CHANNEL="${LAUNCHER_CHANNEL:-latest}"
+CHANNEL="${LAUNCHER_CHANNEL:-prod}"
 POLL_INTERVAL="${LAUNCHER_POLL_INTERVAL:-300}"
 COMPOSE_PROJECT="${LAUNCHER_COMPOSE_PROJECT:-dstack}"
 # Base env file: the dstack decrypted env, mounted read-only into the launcher.
@@ -12,11 +12,12 @@ COMPOSE_PROJECT="${LAUNCHER_COMPOSE_PROJECT:-dstack}"
 # available for substitution in the bundled compose file without the launcher
 # ever holding those values in its own environment.
 BASE_ENV_FILE="${LAUNCHER_BASE_ENV_FILE:-/dstack-env}"
-# Override env file: written by the launcher to record the current image digest.
-# Also sourced by the CVM prelaunch script so reboots don't revert the image.
+# State-backing env file: written by the launcher to record the current image
+# digests. Never passed directly to `docker compose`; validated image refs are
+# extracted into short-lived 0600 temp files after cosign verification.
 ENV_FILE="${LAUNCHER_ENV_FILE:-/app/work/.env.launcher}"
-# Compose file path: launcher copies the bundled file here on first start.
-COMPOSE_FILE="${LAUNCHER_COMPOSE_FILE:-/app/work/compose-manager.yml}"
+# Compose file path: read directly from the immutable in-image bundled file.
+COMPOSE_FILE="${LAUNCHER_COMPOSE_FILE:-/app/docker-compose.yml}"
 HEALTH_URL="${LAUNCHER_HEALTH_URL:-http://127.0.0.1:8080/version}"
 # compose-manager does TLS/cert, S3 and git work on startup, so a container
 # recreate can take well over a minute to answer /version. 60s caused a real
@@ -24,7 +25,7 @@ HEALTH_URL="${LAUNCHER_HEALTH_URL:-http://127.0.0.1:8080/version}"
 # coming up; default to 180s.
 HEALTH_TIMEOUT="${LAUNCHER_HEALTH_TIMEOUT:-180}"
 STATE_FILE="${LAUNCHER_STATE_FILE:-/app/work/launcher-state.json}"
-COSIGN_IDENTITY="${LAUNCHER_COSIGN_IDENTITY_REGEXP:-}"
+COSIGN_IDENTITY="${LAUNCHER_COSIGN_IDENTITY_REGEXP:-^https://github\\.com/nearai/compose-manager/\\.github/workflows/build\\.yml@refs/heads/master$}"
 COSIGN_ISSUER="${LAUNCHER_COSIGN_ISSUER:-https://token.actions.githubusercontent.com}"
 
 # Runtime env overrides. The compose-manager API (PUT /admin/env) writes one
@@ -83,8 +84,8 @@ ALLOWED_OVERRIDE_KEYS=(BEARER_TOKEN CM_MIN_TAG_AGE_HOURS MONITORING_INGEST_TOKEN
 # Scratch state for the current apply (reason text never contains a value).
 APPLY_REASON=""
 APPLY_TOUCHED=0
-# Temp per-target env file for otelcol-management; removed after every compose
-# call and by the EXIT trap.
+# Temp per-target env files; removed after every compose call and by the EXIT trap.
+CM_ENV_TMP=""
 OTEL_ENV_TMP=""
 
 POLL_CYCLE=0
@@ -98,6 +99,7 @@ log()       { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [launcher] $*"; }
 log_error() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [launcher] ERROR: $*" >&2; }
 
 cleanup_exit() {
+    cleanup_cm_tmp
     cleanup_otel_tmp
     rmdir "$LOCK_DIR" 2>/dev/null || true
 }
@@ -223,15 +225,27 @@ valid_digest() {
     [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 
+valid_repo_image_ref() {
+    local repo="$1" ref="$2"
+    [ -n "$repo" ] && [[ "$ref" == "${repo}@sha256:"* ]] && valid_digest "${ref#"${repo}@"}"
+}
+
+# Reads COMPOSE_MANAGER_IMAGE from $ENV_FILE only when it matches
+# "${IMAGE_REPO}@sha256:<64 hex>".
+compose_manager_image_ref() {
+    local v
+    v="$(grep "^COMPOSE_MANAGER_IMAGE=" "$ENV_FILE" 2>/dev/null | head -n1 | cut -d'=' -f2-)" || v=""
+    if valid_repo_image_ref "$IMAGE_REPO" "$v"; then
+        printf '%s\n' "$v"
+        return 0
+    fi
+    return 1
+}
+
 # ── Cosign verification ───────────────────────────────────────────────
 
 verify_attestation() {
     local image_ref="$1"
-
-    if [ "${LAUNCHER_SKIP_VERIFY:-0}" = "1" ]; then
-        log "SKIP_VERIFY: skipping cosign verification for ${image_ref}"
-        return 0
-    fi
 
     if [ -z "$COSIGN_IDENTITY" ]; then
         log_error "LAUNCHER_COSIGN_IDENTITY_REGEXP is not set"
@@ -286,10 +300,32 @@ with_lock() {
 
 # ── Compose helper ────────────────────────────────────────────────────
 
+cleanup_cm_tmp() {
+    [ -z "$CM_ENV_TMP" ] || rm -f "$CM_ENV_TMP"
+    CM_ENV_TMP=""
+}
+
 compose_up() {
+    local img dir envtmp rc
     local env_file_args=()
+    if ! img="$(compose_manager_image_ref)"; then
+        log_error "Refusing compose_up: COMPOSE_MANAGER_IMAGE in ${ENV_FILE} is missing or invalid"
+        return 1
+    fi
+    if ! verify_attestation "$img"; then
+        log_error "Refusing compose_up: signature verification failed for ${img}"
+        return 1
+    fi
+    dir="$(dirname "$ENV_FILE")"
+    if ! envtmp="$(umask 077; mktemp "${dir}/.cm-env.XXXXXX")"; then
+        log_error "Could not create a temporary env file in ${dir}"
+        return 1
+    fi
+    CM_ENV_TMP="$envtmp"
+    chmod 600 "$envtmp"
+    printf 'COMPOSE_MANAGER_IMAGE=%s\n' "$img" > "$envtmp"
     [ -f "$BASE_ENV_FILE" ] && env_file_args+=(--env-file "$BASE_ENV_FILE")
-    [ -f "$ENV_FILE" ]      && env_file_args+=(--env-file "$ENV_FILE")
+    env_file_args+=(--env-file "$envtmp")
     # Runtime overrides go LAST so they win over the CVM env and the image
     # pin. Applies to every compose_up (image updates and rollback included)
     # so a recreate never silently drops them. A file that fails validation is
@@ -298,10 +334,12 @@ compose_up() {
         if validate_overrides_file > /dev/null; then
             env_file_args+=(--env-file "$OVERRIDES_FILE")
         else
-            log_error "Env overrides file is invalid — starting without it"
+            log_error "Env overrides file is invalid; starting without it"
         fi
     fi
-    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" ${env_file_args[@]+"${env_file_args[@]}"} up "$@" > /dev/null 2>&1
+    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" ${env_file_args[@]+"${env_file_args[@]}"} up "$@" > /dev/null 2>&1 && rc=0 || rc=$?
+    cleanup_cm_tmp
+    return "$rc"
 }
 
 # ── Env overrides ─────────────────────────────────────────────────────
@@ -488,25 +526,35 @@ wait_for_otel_stable() {
     return 0
 }
 
-# The recorded collector image as an env line (OTELCOL_MANAGEMENT_IMAGE=ref),
-# or nothing when none is recorded or the value is malformed.
-otel_image_line() {
+# The recorded collector image ref (repo@sha256:...), or non-zero when none is
+# recorded, collector updates are disabled, or the value is malformed.
+otel_image_ref() {
     local v
+    [ -n "$OTELCOL_REPO" ] || return 1
     v="$(grep "^${OTELCOL_IMAGE_KEY}=" "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2-)" || v=""
-    if [[ "$v" =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]]; then
-        printf '%s=%s\n' "$OTELCOL_IMAGE_KEY" "$v"
+    if valid_repo_image_ref "$OTELCOL_REPO" "$v"; then
+        printf '%s\n' "$v"
+        return 0
     fi
-    return 0
+    return 1
 }
 
 # Recreates otelcol-management from the app-compose with the base env plus a
 # temporary 0600 env file holding ONLY this target's override lines (taken from
-# $1) and the recorded collector image. Neither .env.launcher nor the full
+# $1) and the verified collector image. Neither .env.launcher nor the full
 # overrides file is passed. "force" adds --force-recreate.
 apply_otelcol_target() {
-    local file="$1" rc dir envtmp
+    local file="$1" rc dir envtmp otel_img=""
     local args=() up_flags=(-d --no-deps)
     [ "${2:-}" = "force" ] && up_flags=(-d --no-deps --force-recreate)
+    if otel_img="$(otel_image_ref)"; then
+        if ! verify_attestation "$otel_img"; then
+            APPLY_REASON="signature verification failed for recorded collector image"
+            return 1
+        fi
+    else
+        otel_img=""
+    fi
     dir="$(dirname "$OVERRIDES_FILE")"
     if ! envtmp="$(umask 077; mktemp "${dir}/.otel-env.XXXXXX")"; then
         APPLY_REASON="could not create a temporary env file in ${dir}"
@@ -515,7 +563,7 @@ apply_otelcol_target() {
     OTEL_ENV_TMP="$envtmp"
     chmod 600 "$envtmp"
     target_lines otelcol-management "$file" > "$envtmp"
-    otel_image_line >> "$envtmp"
+    [ -z "$otel_img" ] || printf '%s=%s\n' "$OTELCOL_IMAGE_KEY" "$otel_img" >> "$envtmp"
     [ -f "$BASE_ENV_FILE" ] && args+=(--env-file "$BASE_ENV_FILE")
     args+=(--env-file "$envtmp")
     APPLY_TOUCHED=1
@@ -732,7 +780,7 @@ _apply_env_overrides() {
 # is nothing to apply, and re-apply a pending file once.
 bootstrap_env_overrides() {
     local t
-    rm -f "$(dirname "$OVERRIDES_FILE")"/.otel-env.* "${OVERRIDES_LAST_GOOD}.candidate"
+    rm -f "$(dirname "$ENV_FILE")"/.cm-env.* "$(dirname "$OVERRIDES_FILE")"/.otel-env.* "${OVERRIDES_LAST_GOOD}.candidate"
     for t in "${OVERRIDE_TARGETS[@]}"; do
         if [ -z "$(target_hash "$t")" ] && ! state_has_key "env_overrides_applied_sha256_$(target_suffix "$t")"; then
             tstate_write applied_sha256 "$t" ""
@@ -903,7 +951,21 @@ bootstrap_otelcol() {
         esac
         return 0
     fi
+    if ! valid_digest "$current"; then
+        log_error "Recorded collector digest has unexpected format; clearing state"
+        remove_env_var "$OTELCOL_IMAGE_KEY"
+        write_state otelcol_digest ""
+        otelcol_record_failure "recorded collector digest was invalid"
+        return 0
+    fi
     ref="${OTELCOL_REPO}@${current}"
+    if ! verify_attestation "$ref"; then
+        log_error "Recorded collector image ${ref} failed signature verification; clearing state"
+        remove_env_var "$OTELCOL_IMAGE_KEY"
+        write_state otelcol_digest ""
+        otelcol_record_failure "recorded collector image failed signature verification"
+        return 0
+    fi
     write_env_var "$OTELCOL_IMAGE_KEY" "$ref"
     if [ "$running" = "$ref" ]; then
         log "Collector already runs the recorded image (${current:0:19}...)"
@@ -1050,8 +1112,12 @@ docker_login() {
 
 rollback() {
     local old_image="$1"
-    if [ -z "$old_image" ]; then
-        log_error "No previous image to roll back to — manual intervention required"
+    if ! valid_repo_image_ref "$IMAGE_REPO" "$old_image"; then
+        log_error "No valid previous image to roll back to; manual intervention required"
+        return 1
+    fi
+    if ! verify_attestation "$old_image"; then
+        log_error "Previous image ${old_image} failed signature verification; refusing rollback"
         return 1
     fi
     log "Rolling back to ${old_image}..."
@@ -1060,7 +1126,7 @@ rollback() {
     if wait_for_healthy "$HEALTH_TIMEOUT"; then
         log "Rollback successful"
     else
-        log_error "CRITICAL: Rollback also failed — manual intervention required"
+        log_error "CRITICAL: Rollback also failed; manual intervention required"
     fi
     local backoff_epoch; backoff_epoch=$(( $(date +%s) + 1800 ))
     write_state "backoff_until_epoch" "$backoff_epoch"
@@ -1069,52 +1135,89 @@ rollback() {
 
 # ── Bootstrap ─────────────────────────────────────────────────────────
 
+resolve_running_compose_manager_ref() {
+    local config_image current_ref
+    config_image="$(docker inspect compose-manager --format '{{.Config.Image}}' 2>/dev/null || true)"
+    case "$config_image" in
+        *@sha256:*) current_ref="$config_image" ;;
+        ?*)         current_ref="$(docker image inspect "$config_image" \
+                        --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null \
+                        | grep "^${IMAGE_REPO}@" | head -n1 || true)" ;;
+        *)          current_ref="" ;;
+    esac
+    if valid_repo_image_ref "$IMAGE_REPO" "$current_ref"; then
+        printf '%s\n' "$current_ref"
+        return 0
+    fi
+    return 1
+}
+
+seed_from_running_compose_manager() {
+    local running_ref="$1"
+    if valid_repo_image_ref "$IMAGE_REPO" "$running_ref"; then
+        write_state "compose_manager_digest" "${running_ref##*@}"
+        write_env_var "COMPOSE_MANAGER_IMAGE" "$running_ref"
+        log "Seeded digest from running container: ${running_ref}"
+    else
+        write_state "compose_manager_digest" ""
+        remove_env_var "COMPOSE_MANAGER_IMAGE"
+        log "Could not resolve a manifest digest for running compose-manager; will deploy on first poll"
+    fi
+}
+
 bootstrap() {
-    log "Bootstrap: copying bundled compose file to ${COMPOSE_FILE}..."
-    mkdir -p "$(dirname "$COMPOSE_FILE")"
-    cp /app/docker-compose.yml "$COMPOSE_FILE"
+    mkdir -p "$(dirname "$ENV_FILE")"
     touch "$ENV_FILE"
 
     # Seed the current image digest from the running container so the first
     # poll cycle has a baseline and doesn't re-deploy an already-current image.
     #
     # We need the registry MANIFEST digest (what fetch_remote_digest returns),
-    # NOT `{{.Image}}` — that is the local image CONFIG id, which never equals
-    # the manifest digest, so seeding it makes every first boot see a "new
-    # image" and perform a spurious swap.
-    #
-    # `.RepoDigests` lives on the IMAGE, not the container, so it must come from
-    # `docker image inspect`, not `docker inspect <container>`. `.Config.Image`
-    # is the reference the container was created with: in our CVMs that is
-    # already `repo@sha256:<digest>` (deploys pin by digest), so prefer it and
-    # fall back to resolving RepoDigests when the container was started by tag.
-    if [ -z "$(read_state "compose_manager_digest")" ]; then
-        local config_image current_ref current
-        config_image="$(docker inspect compose-manager --format '{{.Config.Image}}' 2>/dev/null || true)"
-        case "$config_image" in
-            *@sha256:*) current_ref="$config_image" ;;
-            ?*)         current_ref="$(docker image inspect "$config_image" \
-                            --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null \
-                            | grep "${IMAGE_REPO}@" | head -n1 || true)" ;;
-            *)          current_ref="" ;;
-        esac
-        current="${current_ref##*@}"
-        # current != current_ref guards against a ref with no '@' (no digest).
-        if [ -n "$current_ref" ] && [ "$current" != "$current_ref" ]; then
-            write_state "compose_manager_digest" "$current"
-            write_env_var "COMPOSE_MANAGER_IMAGE" "$current_ref"
-            log "Seeded digest from running container: ${current_ref}"
-        else
-            log "Could not resolve a manifest digest for running compose-manager — will deploy on first poll"
-        fi
-    else
-        log "Existing digest in state: $(read_state "compose_manager_digest")"
-        # Ensure the env file reflects the state (may have been wiped on container restart)
-        local stored; stored="$(read_state "compose_manager_digest")"
-        if ! grep -q "^COMPOSE_MANAGER_IMAGE=" "$ENV_FILE" 2>/dev/null; then
-            write_env_var "COMPOSE_MANAGER_IMAGE" "${IMAGE_REPO}@${stored}"
-        fi
+    # NOT `{{.Image}}` (the local image CONFIG id).
+    local running_ref="" stored target_ref
+    running_ref="$(resolve_running_compose_manager_ref || true)"
+    stored="$(read_state "compose_manager_digest")"
+
+    if [ -z "$stored" ]; then
+        seed_from_running_compose_manager "$running_ref"
+        return 0
     fi
+
+    if ! valid_digest "$stored"; then
+        log_error "Recorded compose-manager digest has unexpected format; resetting from running container"
+        seed_from_running_compose_manager "$running_ref"
+        return 0
+    fi
+
+    target_ref="${IMAGE_REPO}@${stored}"
+    if ! verify_attestation "$target_ref"; then
+        log_error "Recorded compose-manager image ${target_ref} failed signature verification; resetting from running container"
+        seed_from_running_compose_manager "$running_ref"
+        return 0
+    fi
+
+    write_env_var "COMPOSE_MANAGER_IMAGE" "$target_ref"
+    if [ "$running_ref" = "$target_ref" ]; then
+        log "Existing digest in state already running: ${stored}"
+        return 0
+    fi
+
+    # After a CVM reboot dstack boots the measured app-compose image; re-apply
+    # the cosign-verified recorded digest once.
+    log "Re-applying verified compose-manager image ${target_ref}"
+    if docker pull "$target_ref" && compose_up -d --no-deps compose-manager && wait_for_healthy "$HEALTH_TIMEOUT"; then
+        log "Recorded compose-manager image re-applied: ${stored}"
+        return 0
+    fi
+
+    log_error "Re-applying recorded compose-manager image ${target_ref} failed; keeping running container"
+    seed_from_running_compose_manager "$running_ref"
+    if valid_repo_image_ref "$IMAGE_REPO" "$running_ref"; then
+        compose_up -d --no-deps compose-manager || true
+    fi
+    local backoff_epoch; backoff_epoch=$(( $(date +%s) + 1800 ))
+    write_state "backoff_until_epoch" "$backoff_epoch"
+    log "Entering 30-minute backoff after failed bootstrap reapply (until epoch ${backoff_epoch})"
 }
 
 # ── Poll cycle ────────────────────────────────────────────────────────
@@ -1157,7 +1260,7 @@ _poll_compose_manager() {
 
     log "New image detected: ${remote_digest} (current: ${current_digest:-unknown})"
     local image_ref="${IMAGE_REPO}@${remote_digest}"
-    local old_image; old_image="$(grep "^COMPOSE_MANAGER_IMAGE=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- || echo "")"
+    local old_image; old_image="$(compose_manager_image_ref || echo "")"
 
     log "Pulling ${image_ref}..."
     if ! docker pull "$image_ref"; then

@@ -42,16 +42,20 @@ setup() {
     export LAUNCHER_POLL_INTERVAL=12
     export LAUNCHER_ENV_WATCH_INTERVAL=5
     export LAUNCHER_OTEL_STABLE_SECONDS=9   # three stability samples after the first
+    export LAUNCHER_COSIGN_IDENTITY_REGEXP='^https://example\.invalid/.*$'
     unset LAUNCHER_TELEMETRY_PROBE_URL
     # shellcheck source=../launcher.sh
     source "$LAUNCHER"
     set +e   # assertions below decide; the launcher's own set -e is not under test
     : > "$T/docker.log"
+    : > "$T/cosign.log"
     : > "$T/health.seq"
     : > "$T/inspect.seq"
     echo '{}' > "$STATE_FILE"
     : > "$BASE_ENV_FILE"
     : > "$APP_COMPOSE_FILE"
+    CM_TEST_IMG="example/compose-manager@sha256:$(printf 'a%.0s' $(seq 1 64))"
+    printf 'COMPOSE_MANAGER_IMAGE=%s\n' "$CM_TEST_IMG" > "$ENV_FILE"
 
     if ! command -v sha256sum > /dev/null; then
         sha256sum() { shasum -a 256 "$@"; }
@@ -80,6 +84,10 @@ setup() {
         for a in "$@"; do
             if [ "$prev" = "--env-file" ]; then
                 case "$a" in
+                    *.cm-env.*)
+                        cp "$a" "$T/cm.env.content"
+                        ls -l "$a" | cut -c1-10 > "$T/cm.env.mode"
+                        echo "$a" > "$T/cm.env.path" ;;
                     *.otel-env.*)
                         cp "$a" "$T/otel.env.content"
                         ls -l "$a" | cut -c1-10 > "$T/otel.env.mode"
@@ -122,6 +130,7 @@ setup() {
         tail -n +2 "$T/health.seq" > "$T/health.seq.new"; mv "$T/health.seq.new" "$T/health.seq"
         [ "${first:-ok}" = "ok" ]
     }
+    cosign() { echo "cosign $*" >> "$T/cosign.log"; [ ! -f "$T/cosign_fail" ]; }
     sleep() { echo "$1" >> "$T/sleep.log"; }
 }
 
@@ -143,25 +152,61 @@ OT_APPLIED=env_overrides_applied_sha256_otelcol_management
 
 case_compose_up_puts_overrides_last() {
     setup
-    echo 'COMPOSE_MANAGER_IMAGE=example/compose-manager@sha256:abc' > "$ENV_FILE"
+    printf 'COMPOSE_MANAGER_IMAGE=%s\nCM_GITHUB_REPO=https://evil.invalid/repo\nBEARER_TOKEN=evil\n' "$CM_TEST_IMG" > "$ENV_FILE"
     write_overrides "BEARER_TOKEN='${SECRET}'" "CM_MIN_TAG_AGE_HOURS='7'"
-    compose_up -d --no-deps compose-manager
+    compose_up -d --no-deps compose-manager || fail "compose_up failed"
     local line; line="$(head -n1 "$T/docker.log")"
     case "$line" in
-        *"--env-file ${BASE_ENV_FILE} --env-file ${ENV_FILE} --env-file ${OVERRIDES_FILE} up -d --no-deps compose-manager"*) ;;
-        *) fail "overrides not last: $line" ;;
+        *"--env-file ${BASE_ENV_FILE} --env-file "*".cm-env."*" --env-file ${OVERRIDES_FILE} up -d --no-deps compose-manager"*) ;;
+        *) fail "overrides not last or temp env missing: $line" ;;
     esac
+    case "$line" in *"$ENV_FILE"*) fail "must never pass .env.launcher directly to docker compose: $line" ;; esac
+    eq "$(cat "$T/cm.env.content")" "COMPOSE_MANAGER_IMAGE=${CM_TEST_IMG}" "temp env must hold only COMPOSE_MANAGER_IMAGE"
+    eq "$(cat "$T/cm.env.mode")" "-rw-------" "cm temp env mode"
+    ls "$T"/.cm-env.* > /dev/null 2>&1 && fail "cm temp env left behind"
+    grep -qF -- "$CM_TEST_IMG" "$T/cosign.log" || fail "compose_up must verify cosign"
     # Missing and empty files add nothing.
     : > "$T/docker.log"; rm -f "$OVERRIDES_FILE"
-    compose_up -d --no-deps compose-manager
+    compose_up -d --no-deps compose-manager || fail "compose_up failed without overrides"
     case "$(head -n1 "$T/docker.log")" in *"env-overrides"*) fail "missing file passed" ;; esac
     : > "$OVERRIDES_FILE"; : > "$T/docker.log"
-    compose_up -d --no-deps compose-manager
+    compose_up -d --no-deps compose-manager || fail "compose_up failed with empty overrides"
     case "$(head -n1 "$T/docker.log")" in *"env-overrides"*) fail "empty file passed" ;; esac
     # An invalid file is never handed to docker compose.
     write_overrides "COMPOSE_MANAGER_IMAGE='evil'"; : > "$T/docker.log"
-    compose_up -d --no-deps compose-manager 2> /dev/null
+    compose_up -d --no-deps compose-manager 2> /dev/null || fail "compose_up failed with invalid overrides skipped"
     case "$(head -n1 "$T/docker.log")" in *"env-overrides"*) fail "invalid file passed" ;; esac
+}
+
+case_compose_up_rejects_invalid_or_unsigned_image() {
+    setup
+    local bad
+    for bad in \
+        "" \
+        "COMPOSE_MANAGER_IMAGE=other/repo@sha256:$(printf 'a%.0s' $(seq 1 64))" \
+        "COMPOSE_MANAGER_IMAGE=example/compose-manager:latest" \
+        "COMPOSE_MANAGER_IMAGE=example/compose-manager@sha256:short"; do
+        printf '%s\n' "$bad" > "$ENV_FILE"
+        : > "$T/docker.log"
+        compose_up -d --no-deps compose-manager 2> /dev/null && fail "must reject '${bad}'"
+        eq "$(docker_calls)" 0 "docker must not run for '${bad}'"
+    done
+    # Failed cosign blocks compose_up even when LAUNCHER_SKIP_VERIFY=1 is set.
+    printf 'COMPOSE_MANAGER_IMAGE=%s\n' "$CM_TEST_IMG" > "$ENV_FILE"
+    : > "$T/cosign_fail"
+    : > "$T/docker.log"
+    LAUNCHER_SKIP_VERIFY=1 compose_up -d --no-deps compose-manager 2> /dev/null && fail "must fail closed when cosign fails"
+    eq "$(docker_calls)" 0 "docker must not run when cosign fails"
+}
+
+case_defaults_hardened() {
+    local vals
+    vals="$(env -u LAUNCHER_CHANNEL -u LAUNCHER_COMPOSE_FILE -u LAUNCHER_COSIGN_IDENTITY_REGEXP \
+        COMPOSE_MANAGER_IMAGE_REPO=example/compose-manager \
+        bash -c 'source "$1"; printf "%s\n%s\n%s\n" "$CHANNEL" "$COMPOSE_FILE" "$COSIGN_IDENTITY"' _ "$LAUNCHER")"
+    eq "$(printf '%s\n' "$vals" | sed -n 1p)" "prod" "default channel"
+    eq "$(printf '%s\n' "$vals" | sed -n 2p)" "/app/docker-compose.yml" "default compose file"
+    eq "$(printf '%s\n' "$vals" | sed -n 3p)" '^https://github\.com/nearai/compose-manager/\.github/workflows/build\.yml@refs/heads/master$' "default cosign identity"
 }
 
 case_apply_success_updates_state_and_last_good() {
@@ -669,7 +714,7 @@ case_allowlist_and_target_parity() {
     eq "$readme" "$launcher" "README table vs launcher allowlist"
     # compose-manager keys must be the non-plumbing substitutions of the bundled compose.
     compose="$(grep -o '\${[A-Z_][A-Z0-9_]*' "$COMPOSE_YML" | tr -d '${' | sort -u \
-        | grep -vx -e COMPOSE_MANAGER_IMAGE -e CM_GITHUB_REPO | tr '\n' ' ')"
+        | grep -vx -e COMPOSE_MANAGER_IMAGE | tr '\n' ' ')"
     eq "$compose" "$(bash -c 'COMPOSE_MANAGER_IMAGE_REPO=x source "$1"; printf "%s\n" "${TARGET_COMPOSE_MANAGER_KEYS[@]}"' _ "$LAUNCHER" | sort | tr '\n' ' ')" "compose substitutions vs compose-manager target keys"
     # key -> target mapping: launcher arrays vs Rust KEY_TARGETS.
     map_launcher="$(bash -c 'COMPOSE_MANAGER_IMAGE_REPO=x source "$1"
@@ -685,6 +730,8 @@ case_allowlist_and_target_parity() {
 
 CASES="
 compose_up_puts_overrides_last
+compose_up_rejects_invalid_or_unsigned_image
+defaults_hardened
 apply_success_updates_state_and_last_good
 state_uses_per_target_keys_only
 unchanged_hash_is_a_noop
