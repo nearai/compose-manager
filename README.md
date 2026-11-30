@@ -386,7 +386,7 @@ hashes are.
 
 | Target | Compose file | Health check after the recreate |
 |--------|--------------|---------------------------------|
-| `compose-manager` | the launcher's bundled `docker-compose.yml` (base env, then `.env.launcher`, then the overrides last) | `GET /version` answers within `LAUNCHER_HEALTH_TIMEOUT` |
+| `compose-manager` | the launcher's bundled read-only `/app/docker-compose.yml` (base env, then a temporary `0600` file with the cosign-verified `COMPOSE_MANAGER_IMAGE`, then the overrides last) | `GET /version` answers within `LAUNCHER_HEALTH_TIMEOUT` |
 | `otelcol-management` | the CVM app-compose, mounted at `LAUNCHER_APP_COMPOSE_FILE` (default `/dstack-app/docker-compose.yaml`); the base env plus a temporary `0600` env file holding only this target's lines | the container stays running and does not restart for `LAUNCHER_OTEL_STABLE_SECONDS` (default 15) |
 
 ```bash

@@ -1335,7 +1335,7 @@ mod tests {
     fn compose_manager_keys_match_launcher_compose_substitutions() {
         let compose = include_str!("../launcher/docker-compose.yml");
         let mut vars = compose_substitution_vars(compose);
-        for plumbing in ["COMPOSE_MANAGER_IMAGE", "CM_GITHUB_REPO"] {
+        for plumbing in ["COMPOSE_MANAGER_IMAGE"] {
             assert!(vars.remove(plumbing), "{plumbing} no longer in launcher compose; update this test");
         }
         let cm_keys: std::collections::BTreeSet<String> = KEY_TARGETS
