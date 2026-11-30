@@ -1215,6 +1215,9 @@ bootstrap() {
     if valid_repo_image_ref "$IMAGE_REPO" "$running_ref"; then
         compose_up -d --no-deps compose-manager || true
     fi
+    local backoff_epoch; backoff_epoch=$(( $(date +%s) + 1800 ))
+    write_state "backoff_until_epoch" "$backoff_epoch"
+    log "Entering 30-minute backoff after failed bootstrap reapply (until epoch ${backoff_epoch})"
 }
 
 # ── Poll cycle ────────────────────────────────────────────────────────

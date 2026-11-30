@@ -356,6 +356,21 @@ case_bootstrap_compose_manager_reapplies_verified_and_rejects_tampered() {
     eq "$(up_calls)" 0 "must not recreate compose-manager when recorded digest fails cosign"
     eq "$(state compose_manager_digest)" "$D0" "state reset to running container digest"
     grep -q "^COMPOSE_MANAGER_IMAGE=${cm_boot}\$" "$ENV_FILE" || fail "env file reset to running container"
+    # Failed health check on bootstrap reapply restores running container and sets backoff.
+    setup
+    echo "$cm_boot" > "$T/config.image"
+    write_state compose_manager_digest "$D2"
+    echo "$D2" > "$T/remote.digest"
+    printf 'fail\n' > "$T/health.seq"
+    bootstrap > "$T/out" 2>&1 || fail "bootstrap failed-reapply path failed"
+    eq "$(state compose_manager_digest)" "$D0" "state reverted to running container after failed reapply"
+    grep -q "^COMPOSE_MANAGER_IMAGE=${cm_boot}\$" "$ENV_FILE" || fail "env file reverted after failed reapply"
+    local until; until="$(state backoff_until_epoch)"
+    [ "$until" -gt "$(date +%s)" ] || fail "backoff_until_epoch must be set after failed bootstrap reapply"
+    : > "$T/docker.log"
+    _poll_compose_manager > "$T/out2" 2>&1 || fail "poll in backoff should return 0"
+    eq "$(docker_count pull)" 0 "immediate poll must skip while in backoff"
+    eq "$(up_calls)" 0 "immediate poll must not recreate while in backoff"
 }
 
 case_bootstrap_seeds_the_digest_from_the_running_container() {
