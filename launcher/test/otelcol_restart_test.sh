@@ -323,6 +323,56 @@ case_reboot_reapply_failure_reverts_to_the_app_compose_image() {
     state otelcol_error | grep -q 're-applying' || fail "error not recorded"
 }
 
+case_reboot_otelcol_rejects_unsigned_recorded_digest() {
+    setup
+    write_state otelcol_digest "$D2"
+    : > "$T/cosign_fail"
+    bootstrap_otelcol > "$T/out" 2>&1
+    eq "$(up_calls)" 0 "must not recreate when recorded digest fails cosign"
+    [ -z "$(env_image)" ] || fail "unverified collector image must be cleared"
+    eq "$(state otelcol_digest)" "" "unverified digest cleared"
+    state otelcol_error | grep -q 'signature verification' || fail "error must mention signature verification"
+}
+
+case_bootstrap_compose_manager_reapplies_verified_and_rejects_tampered() {
+    setup
+    local cm_boot="example/compose-manager@${D0}"
+    local cm_new="example/compose-manager@${D2}"
+    echo "$cm_boot" > "$T/config.image"
+    write_state compose_manager_digest "$D2"
+    rm -f "$COMPOSE_FILE"
+    bootstrap > "$T/out" 2>&1 || fail "bootstrap failed"
+    [ ! -e "$COMPOSE_FILE" ] || fail "bootstrap must not copy bundled compose file to writable work dir"
+    grep -q "^docker pull ${cm_new}\$" "$T/docker.log" || fail "bootstrap must pull verified digest on reboot"
+    eq "$(up_calls)" 1 "bootstrap must re-apply verified digest on reboot"
+    grep -q "^COMPOSE_MANAGER_IMAGE=${cm_new}\$" "$ENV_FILE" || fail "env file updated with verified digest"
+    # Tampered/unsigned recorded digest is rejected and reset to running container.
+    setup
+    echo "$cm_boot" > "$T/config.image"
+    write_state compose_manager_digest "$D2"
+    printf 'COMPOSE_MANAGER_IMAGE=evil/repo@%s\n' "$D2" > "$ENV_FILE"
+    : > "$T/cosign_fail"
+    bootstrap > "$T/out" 2>&1 || fail "bootstrap reset failed"
+    eq "$(up_calls)" 0 "must not recreate compose-manager when recorded digest fails cosign"
+    eq "$(state compose_manager_digest)" "$D0" "state reset to running container digest"
+    grep -q "^COMPOSE_MANAGER_IMAGE=${cm_boot}\$" "$ENV_FILE" || fail "env file reset to running container"
+    # Failed health check on bootstrap reapply restores running container and sets backoff.
+    setup
+    echo "$cm_boot" > "$T/config.image"
+    write_state compose_manager_digest "$D2"
+    echo "$D2" > "$T/remote.digest"
+    printf 'fail\n' > "$T/health.seq"
+    bootstrap > "$T/out" 2>&1 || fail "bootstrap failed-reapply path failed"
+    eq "$(state compose_manager_digest)" "$D0" "state reverted to running container after failed reapply"
+    grep -q "^COMPOSE_MANAGER_IMAGE=${cm_boot}\$" "$ENV_FILE" || fail "env file reverted after failed reapply"
+    local until; until="$(state backoff_until_epoch)"
+    [ "$until" -gt "$(date +%s)" ] || fail "backoff_until_epoch must be set after failed bootstrap reapply"
+    : > "$T/docker.log"
+    _poll_compose_manager > "$T/out2" 2>&1 || fail "poll in backoff should return 0"
+    eq "$(docker_count pull)" 0 "immediate poll must skip while in backoff"
+    eq "$(up_calls)" 0 "immediate poll must not recreate while in backoff"
+}
+
 case_bootstrap_seeds_the_digest_from_the_running_container() {
     setup
     echo "${REPO}@${D1}" > "$T/config.image"
@@ -539,6 +589,8 @@ missing_service_in_app_compose_skips_the_update
 disabled_without_repo_or_app_compose
 reboot_reapplies_the_recorded_image
 reboot_reapply_failure_reverts_to_the_app_compose_image
+reboot_otelcol_rejects_unsigned_recorded_digest
+bootstrap_compose_manager_reapplies_verified_and_rejects_tampered
 bootstrap_seeds_the_digest_from_the_running_container
 reboot_with_overrides_recreates_the_collector_only_once
 env_override_apply_keeps_the_recorded_image
