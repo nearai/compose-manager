@@ -1021,9 +1021,39 @@ struct GitHubCommitRef {
     sha: String,
 }
 
+#[derive(Deserialize)]
+struct GitHubRef {
+    #[serde(rename = "ref")]
+    name: String,
+    object: GitHubCommitRef,
+}
+
 /// Maps a failed GitHub lookup to a 502 that names what could not be checked.
 fn github_unavailable(what: &str, detail: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::BAD_GATEWAY, format!("could not check {}: {}", what, detail))
+}
+
+/// Reads one GitHub API resource as JSON. `None` when GitHub answers 404; any
+/// other failure is a 502 that names what could not be checked.
+async fn github_get<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    url: url::Url,
+    what: &str,
+) -> Result<Option<T>, (StatusCode, String)> {
+    let resp = state.http.get(url)
+        .header("User-Agent", "compose-manager")
+        .send().await
+        .map_err(|_| github_unavailable(what, "GitHub API request failed"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(github_unavailable(what, format!("GitHub API returned HTTP {}", status.as_u16())));
+    }
+    resp.json().await
+        .map(Some)
+        .map_err(|_| github_unavailable(what, "unexpected GitHub API response"))
 }
 
 /// The default branch of the configured repository, asked from GitHub on first
@@ -1034,15 +1064,8 @@ async fn default_branch(state: &AppState) -> Result<&str, (StatusCode, String)> 
         .default_branch
         .get_or_try_init(|| async {
             let url = repo_api_url(state, []).map_err(|e| github_unavailable(WHAT, e))?;
-            let resp = state.http.get(url)
-                .header("User-Agent", "compose-manager")
-                .send().await
-                .map_err(|_| github_unavailable(WHAT, "GitHub API request failed"))?;
-            if !resp.status().is_success() {
-                return Err(github_unavailable(WHAT, format!("GitHub API returned HTTP {}", resp.status().as_u16())));
-            }
-            let repo: GitHubRepo = resp.json().await
-                .map_err(|_| github_unavailable(WHAT, "unexpected GitHub API response"))?;
+            let repo: GitHubRepo = github_get(state, url, WHAT).await?
+                .ok_or_else(|| github_unavailable(WHAT, "GitHub API returned HTTP 404"))?;
             if !is_usable_branch_name(&repo.default_branch) {
                 return Err(github_unavailable(WHAT, "unexpected branch name from GitHub"));
             }
@@ -1061,9 +1084,24 @@ fn is_usable_branch_name(name: &str) -> bool {
         && name.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-/// True when the comparison `<sha>...<branch>` says `sha` is the branch head or
-/// one of its ancestors: the branch is not behind it and their merge base is
-/// `sha` itself.
+/// The commit the default branch points at now, read by its exact ref. Any
+/// answer other than that ref with a full commit SHA is a 502.
+async fn default_branch_head(state: &AppState, branch: &str) -> Result<String, (StatusCode, String)> {
+    const WHAT: &str = "the head of the default branch";
+    let url = repo_api_url(state, ["git", "ref", "heads"].into_iter().chain(branch.split('/')))
+        .map_err(|e| github_unavailable(WHAT, e))?;
+    let head: GitHubRef = github_get(state, url, WHAT).await?
+        .ok_or_else(|| github_unavailable(WHAT, format!("branch '{}' not found", branch)))?;
+    if head.name.strip_prefix("refs/heads/") != Some(branch) {
+        return Err(github_unavailable(WHAT, "unexpected ref from GitHub"));
+    }
+    ensure_commit_sha(&head.object.sha).map_err(|e| github_unavailable(WHAT, e))?;
+    Ok(head.object.sha)
+}
+
+/// True when the comparison `<sha>...<branch head>` says `sha` is the branch
+/// head or one of its ancestors: the head is not behind it and their merge base
+/// is `sha` itself.
 fn comparison_contains(cmp: &GitHubComparison, sha: &str) -> bool {
     matches!(cmp.status.as_str(), "ahead" | "identical")
         && cmp.behind_by == 0
@@ -1079,39 +1117,24 @@ async fn ensure_on_default_branch(state: &AppState, tag: &str, sha: &str) -> Res
     const WHAT: &str = "the tag against the default branch";
     ensure_commit_sha(sha).map_err(|e| github_unavailable(WHAT, e))?;
     let branch = default_branch(state).await?;
+    let head = default_branch_head(state, branch).await?;
 
-    // compare/<sha>...heads/<branch>: `heads/` selects the branch by its
-    // qualified name. Asking for the second page of one commit keeps the
-    // changed-file list out of the response.
-    let base = format!("{}...heads", sha);
-    let mut url = repo_api_url(state, ["compare", base.as_str()].into_iter().chain(branch.split('/')))
+    // Both sides of the comparison are commit SHAs. Asking for the second page
+    // of one commit keeps the changed-file list out of the response.
+    let basehead = format!("{}...{}", sha, head);
+    let mut url = repo_api_url(state, ["compare", basehead.as_str()])
         .map_err(|e| github_unavailable(WHAT, e))?;
     url.query_pairs_mut().append_pair("per_page", "1").append_pair("page", "2");
 
-    let resp = state.http.get(url)
-        .header("User-Agent", "compose-manager")
-        .send().await
-        .map_err(|_| github_unavailable(WHAT, "GitHub API request failed"))?;
-
-    let not_on_branch = || {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("tag '{}' is not on the default branch: commit {} is not reachable from '{}'", tag, sha, branch),
-        )
-    };
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(not_on_branch());
+    // No comparison (404) means GitHub finds no common history.
+    let cmp: Option<GitHubComparison> = github_get(state, url, WHAT).await?;
+    if cmp.is_some_and(|cmp| comparison_contains(&cmp, sha)) {
+        return Ok(());
     }
-    if !status.is_success() {
-        return Err(github_unavailable(WHAT, format!("GitHub API returned HTTP {}", status.as_u16())));
-    }
-    let cmp: GitHubComparison = resp.json().await
-        .map_err(|_| github_unavailable(WHAT, "unexpected GitHub API response"))?;
-    if !comparison_contains(&cmp, sha) {
-        return Err(not_on_branch());
-    }
-    Ok(())
+    Err((
+        StatusCode::BAD_REQUEST,
+        format!("tag '{}' is not on the default branch: commit {} is not reachable from '{}'", tag, sha, branch),
+    ))
 }
 
 /// Resolves the `tag` of a deploy request: everything `validate_tag` checks,
@@ -1128,8 +1151,9 @@ const MAX_COMPOSE_FILE_LEN: usize = 255;
 const MAX_TAG_LEN: usize = 200;
 
 /// Entries that compose-manager and its launcher keep at the top of the work
-/// directory. Compose files are placed in the same directory, so a request path
-/// may not start with one of these names.
+/// directory, including earlier launcher versions (`compose-manager.yml`).
+/// Compose files are placed in the same directory, so a request path may not
+/// start with one of these names.
 const RESERVED_WORK_DIR_NAMES: &[&str] = &[
     "actions.json",
     "deployed.json",
@@ -6766,7 +6790,13 @@ Build cache usage: 0B
     /// A commit for which the comparison endpoint fails.
     const COMPARE_FAILS: &str = "6666666666666666666666666666666666666666";
 
-    /// Answers the three GitHub REST calls made for repository `o/r`.
+    /// Default branch names for which the fake ref lookup answers oddly.
+    const MISSING_BRANCH: &str = "missing";
+    const OTHER_REF: &str = "other-ref";
+    const SHORT_SHA: &str = "short-sha";
+
+    /// Answers the four GitHub REST calls made for repository `o/r`. The
+    /// comparison is only known between two commits, never by branch name.
     fn fake_github_response(path: &str, default_branch: &str) -> Response {
         let ok = |v: serde_json::Value| Json(v).into_response();
         let Some(rest) = path.strip_prefix("/repos/o/r") else {
@@ -6788,8 +6818,16 @@ Build cache usage: 0B
                 "commit": {"committer": {"date": "2020-01-01T00:00:00Z"}},
             }));
         }
+        if let Some(branch) = rest.strip_prefix("/git/ref/heads/") {
+            if branch != default_branch || branch == MISSING_BRANCH {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let name = if branch == OTHER_REF { "refs/heads/other-ref-2".into() } else { format!("refs/heads/{}", branch) };
+            let sha = if branch == SHORT_SHA { &MAIN_HEAD[..7] } else { MAIN_HEAD };
+            return ok(serde_json::json!({"ref": name, "object": {"type": "commit", "sha": sha}}));
+        }
         if let Some(basehead) = rest.strip_prefix("/compare/") {
-            let Some(sha) = basehead.strip_suffix(&format!("...heads/{}", default_branch)) else {
+            let Some(sha) = basehead.strip_suffix(&format!("...{}", MAIN_HEAD)) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             let (status, behind_by, merge_base) = match sha {
@@ -6849,8 +6887,12 @@ Build cache usage: 0B
         (state, requests)
     }
 
-    fn compare_request(sha: &str, branch: &str) -> String {
-        format!("/repos/o/r/compare/{}...heads/{}?per_page=1&page=2", sha, branch)
+    fn head_request(branch: &str) -> String {
+        format!("/repos/o/r/git/ref/heads/{}", branch)
+    }
+
+    fn compare_request(sha: &str) -> String {
+        format!("/repos/o/r/compare/{}...{}?per_page=1&page=2", sha, MAIN_HEAD)
     }
 
     #[tokio::test]
@@ -6862,11 +6904,14 @@ Build cache usage: 0B
             assert_eq!(info.commit_sha, sha, "{}", tag);
         }
         let requests = requests.lock().unwrap();
-        // The resolved commit is the base of the comparison, the branch its head.
-        assert_eq!(requests.iter().filter(|r| **r == compare_request(MAIN_OLD, "main")).count(), 2);
-        assert_eq!(requests.iter().filter(|r| **r == compare_request(MAIN_HEAD, "main")).count(), 2);
-        // The default branch is looked up once.
+        // The resolved commit is compared with the head of the default branch,
+        // both as commit SHAs.
+        assert_eq!(requests.iter().filter(|r| **r == compare_request(MAIN_OLD)).count(), 2);
+        assert_eq!(requests.iter().filter(|r| **r == compare_request(MAIN_HEAD)).count(), 2);
+        assert_eq!(requests.iter().filter(|r| r.starts_with("/repos/o/r/compare/")).count(), 4);
+        // The default branch name is looked up once, its head for every request.
         assert_eq!(requests.iter().filter(|r| r.as_str() == "/repos/o/r").count(), 1);
+        assert_eq!(requests.iter().filter(|r| **r == head_request("main")).count(), 4);
     }
 
     #[tokio::test]
@@ -6879,7 +6924,7 @@ Build cache usage: 0B
             assert_eq!(code, StatusCode::BAD_REQUEST, "{}: {}", tag, msg);
             assert!(msg.contains("is not on the default branch") && msg.contains("'main'"), "{}", msg);
         }
-        assert!(requests.lock().unwrap().contains(&compare_request(SIDE_BRANCH, "main")));
+        assert!(requests.lock().unwrap().contains(&compare_request(SIDE_BRANCH)));
         // compose_down only records its tag, so it keeps the previous rule.
         assert_eq!(validate_tag(&state, "feature").await.ok().map(|i| i.commit_sha).as_deref(), Some(SIDE_BRANCH));
     }
@@ -6899,10 +6944,25 @@ Build cache usage: 0B
     }
 
     #[tokio::test]
+    async fn deploy_tag_is_refused_unless_the_exact_branch_head_is_read() {
+        // The branch is missing, GitHub answers with another ref, or with
+        // something that is not a full commit SHA: nothing is compared.
+        for branch in [MISSING_BRANCH, OTHER_REF, SHORT_SHA] {
+            let (state, requests) = fake_github(branch, 0).await;
+            let (code, msg) = validate_deploy_tag(&state, MAIN_OLD).await.err().expect(branch);
+            assert_eq!(code, StatusCode::BAD_GATEWAY, "{}: {}", branch, msg);
+            assert!(msg.contains("the head of the default branch"), "{}: {}", branch, msg);
+            let requests = requests.lock().unwrap();
+            assert!(requests.contains(&head_request(branch)), "{:?}", requests);
+            assert!(!requests.iter().any(|r| r.contains("/compare/")), "{:?}", requests);
+        }
+    }
+
+    #[tokio::test]
     async fn default_branch_with_a_slash_keeps_its_path_segments() {
         let (state, requests) = fake_github("release/2026", 0).await;
         assert!(validate_deploy_tag(&state, MAIN_OLD).await.is_ok());
-        assert!(requests.lock().unwrap().contains(&compare_request(MAIN_OLD, "release/2026")));
+        assert!(requests.lock().unwrap().contains(&head_request("release/2026")));
     }
 
     #[tokio::test]
@@ -6910,7 +6970,7 @@ Build cache usage: 0B
         let (state, requests) = fake_github("release+prod", 0).await;
         assert!(validate_tag_name("release+prod").is_err());
         assert!(validate_deploy_tag(&state, MAIN_OLD).await.is_ok());
-        assert!(requests.lock().unwrap().contains(&compare_request(MAIN_OLD, "release+prod")));
+        assert!(requests.lock().unwrap().contains(&head_request("release+prod")));
     }
 
     #[test]
@@ -6942,7 +7002,6 @@ Build cache usage: 0B
             assert!(!comparison_contains(&bad, MAIN_OLD));
         }
     }
-
 
     #[tokio::test]
     async fn slack_notification_posts_to_configured_webhook() {

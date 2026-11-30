@@ -30,15 +30,16 @@ must be at least `MIN_TAG_AGE_HOURS` old and must be on the repository's default
 branch (the branch head or one of its ancestors). A tag or commit that is not on
 the default branch is refused with `400`; if GitHub cannot answer the check, the
 request is refused with `502`. This applies to every mode of `/compose/up`
-(apply, `dry_run`, `materialize_only`). The default branch is looked up once per
-process.
+(apply, `dry_run`, `materialize_only`). The name of the default branch is looked
+up once per process; its head is read for every request.
 
 **`file`:** a relative path of `/`-separated components made of `[A-Za-z0-9._-]`.
-No component may start with `.`, and the first component may not be one of
-compose-manager's own files in the work directory (`actions.json`,
-`deployed.json`, `.env.launcher`, `env-overrides`, `compose-manager.yml`,
-`launcher-state.json`, `launcher-restart-request.json`), nor one of those names
-followed by a dot suffix such as `.tmp` or `.lock`. The same rule applies to
+No component may start with `.`, and the first component may not be one of the
+files that compose-manager or its launcher (current or earlier versions) keep in
+the work directory (`actions.json`, `deployed.json`, `.env.launcher`,
+`env-overrides`, `compose-manager.yml`, `launcher-state.json`,
+`launcher-restart-request.json`), nor one of those names followed by a dot
+suffix such as `.tmp` or `.lock`. The same rule applies to
 `file` in `/compose/down` and `/compose/logs`.
 
 **`dry_run` (plan-only):** set `"dry_run": true` to PLAN a change without applying
