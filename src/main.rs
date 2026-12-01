@@ -1780,20 +1780,56 @@ impl EndpointRetry {
     }
 }
 
-/// Parse `(network, container)` pairs from buffered stderr lines.
-/// Matches Docker's "endpoint with name X already exists in network Y".
+/// Parse distinct `(network, container)` pairs from buffered stderr lines.
+/// A line counts only when it is Docker's whole error, "Error response from
+/// daemon: endpoint with name X already exists in network Y" (newer engines
+/// add "failed to set up container networking: " first), and both names are
+/// valid.
 fn parse_endpoint_errors(lines: &VecDeque<String>) -> Vec<(String, String)> {
-    let needle = "endpoint with name ";
-    let sep = " already exists in network ";
-    lines.iter().filter_map(|line| {
-        let start = line.find(needle)? + needle.len();
-        let rest = &line[start..];
-        let mid = rest.find(sep)?;
-        let container = rest[..mid].trim().to_string();
-        let network = rest[mid + sep.len()..].trim().to_string();
-        if container.is_empty() || network.is_empty() { return None; }
-        Some((network, container))
-    }).collect()
+    let mut pairs = Vec::new();
+    for line in lines {
+        let Some(msg) = line.strip_prefix("Error response from daemon: ") else { continue };
+        let msg = msg.strip_prefix("failed to set up container networking: ").unwrap_or(msg);
+        let Some((container, network)) = msg
+            .strip_prefix("endpoint with name ")
+            .and_then(|rest| rest.split_once(" already exists in network "))
+        else { continue };
+        let network = network.trim_end();
+        let pair = (network.to_string(), container.to_string());
+        if validate_service_name(container).is_ok() && validate_service_name(network).is_ok() && !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
+
+/// Clears one stale network endpoint before `up` is retried. The script never
+/// changes: the project, network and container names are its arguments. It
+/// removes the container only when its Compose project is the given one, and
+/// disconnects the endpoint only then or when there is no such container. In
+/// every other case, including a lookup that fails for another reason, it
+/// changes nothing. It always exits 0, so `up` is still retried.
+const CLEAR_ENDPOINT_SCRIPT: &str = r#"
+project=$1 network=$2 container=$3
+if owner=$(docker container inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' -- "$container" 2>&1); then
+    [ "$owner" = "$project" ] || exit 0
+    docker rm -f -- "$container" >/dev/null 2>&1
+else
+    case $owner in
+        *"No such container"*) ;;
+        *) exit 0 ;;
+    esac
+fi
+docker network disconnect --force -- "$network" "$container" >/dev/null 2>&1
+exit 0
+"#;
+
+fn clear_endpoint_cmd(project: &str, network: &str, container: &str) -> AsyncCommand {
+    let mut cmd = AsyncCommand::new("sh");
+    cmd.args(["-c", CLEAR_ENDPOINT_SCRIPT, "sh", project, network, container]);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd
 }
 
 /// ADVISORY parsed verdict of a `docker compose --dry-run up`. The RAW dry-run
@@ -1896,7 +1932,8 @@ struct NdjsonStream {
     /// Rolling buffer of the last 30 stderr lines, used to detect Docker
     /// endpoint-conflict errors so we can inject a recovery + retry.
     stderr_tail: VecDeque<String>,
-    /// If set, a failed phase will check stderr_tail for stale-endpoint errors.
+    /// If set, a failed `up` checks its own output (stderr_tail) for
+    /// stale-endpoint errors.
     /// On match: disconnect the endpoint(s) and retry `up` once.
     endpoint_retry: Option<EndpointRetry>,
     /// When `Some`, this stream is a `--dry-run` plan: every stdout+stderr line
@@ -1986,6 +2023,29 @@ fn parse_image_ids(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+impl NdjsonStream {
+    /// The commands to run after the last phase (`up`, the only one that starts
+    /// containers) failed because of stale network endpoints: clear each
+    /// endpoint, then retry `up`. `None` when another phase failed, its output
+    /// reports no such endpoint, or the one retry was already used.
+    fn endpoint_recovery(&mut self) -> Option<VecDeque<AsyncCommand>> {
+        if !self.pending_commands.is_empty() {
+            return None;
+        }
+        let endpoints = parse_endpoint_errors(&self.stderr_tail);
+        if endpoints.is_empty() {
+            return None;
+        }
+        let retry = self.endpoint_retry.take()?;
+        let mut commands: VecDeque<AsyncCommand> = endpoints
+            .iter()
+            .map(|(network, container)| clear_endpoint_cmd(&retry.project, network, container))
+            .collect();
+        commands.push_back(retry.build_cmd());
+        Some(commands)
+    }
+}
+
 impl Stream for NdjsonStream {
     type Item = Result<String, std::io::Error>;
 
@@ -2073,6 +2133,7 @@ impl Stream for NdjsonStream {
                         // If successful and more commands pending, start next
                         if status.success() {
                             if let Some(mut next_cmd) = this.pending_commands.pop_front() {
+                                this.stderr_tail.clear();
                                 match next_cmd.spawn() {
                                     Ok(mut child) => {
                                         this.stdout = child.stdout.take().map(|s| BufReader::new(s).lines());
@@ -2096,54 +2157,30 @@ impl Stream for NdjsonStream {
                         }
 
                         // On failure, check whether stale Docker network endpoints
-                        // caused it. If so, disconnect them and retry `up` once.
+                        // caused it. If so, clear them and retry `up` once.
                         if !status.success() {
-                            if let Some(retry) = this.endpoint_retry.take() {
-                                let errors = parse_endpoint_errors(&this.stderr_tail);
-                                if !errors.is_empty() {
-                                    info!(endpoints = ?errors, "Stale network endpoints detected; disconnecting and retrying compose up");
-                                    this.stderr_tail.clear();
-                                    // Recovery: for each stale endpoint, remove the container
-                                    // (which also disconnects it) and then force-disconnect the
-                                    // network endpoint. Both steps are wrapped in a shell
-                                    // one-liner that always exits 0: if the container was
-                                    // already removed (true ghost endpoint), `docker rm -f`
-                                    // exits non-zero, which would abort the pipeline before
-                                    // the retry. The `2>/dev/null; true` ensures the recovery
-                                    // step always succeeds so compose up is always retried.
-                                    let mut recovery: Vec<AsyncCommand> = errors.into_iter().map(|(network, container)| {
-                                        let shell = format!(
-                                            "docker rm -f {container} 2>/dev/null; docker network disconnect --force {network} {container} 2>/dev/null; true"
-                                        );
-                                        let mut cmd = AsyncCommand::new("sh");
-                                        cmd.args(["-c", &shell]);
-                                        cmd.stdout(std::process::Stdio::piped());
-                                        cmd.stderr(std::process::Stdio::piped());
-                                        cmd
-                                    }).collect();
-                                    recovery.push(retry.build_cmd());
-                                    for cmd in recovery.into_iter().rev() {
-                                        this.pending_commands.push_front(cmd);
-                                    }
-                                    if let Some(mut next_cmd) = this.pending_commands.pop_front() {
-                                        match next_cmd.spawn() {
-                                            Ok(mut child) => {
-                                                this.stdout = child.stdout.take().map(|s| BufReader::new(s).lines());
-                                                this.stderr = child.stderr.take().map(|s| BufReader::new(s).lines());
-                                                this.wait_fut = Some(Box::pin(async move {
-                                                    let mut child = child;
-                                                    child.wait().await
-                                                }));
-                                                cx.waker().wake_by_ref();
-                                                return Poll::Pending;
+                            if let Some(commands) = this.endpoint_recovery() {
+                                info!(endpoints = commands.len() - 1, "Stale network endpoints detected; clearing them and retrying compose up");
+                                this.stderr_tail.clear();
+                                this.pending_commands = commands;
+                                if let Some(mut next_cmd) = this.pending_commands.pop_front() {
+                                    match next_cmd.spawn() {
+                                        Ok(mut child) => {
+                                            this.stdout = child.stdout.take().map(|s| BufReader::new(s).lines());
+                                            this.stderr = child.stderr.take().map(|s| BufReader::new(s).lines());
+                                            this.wait_fut = Some(Box::pin(async move {
+                                                let mut child = child;
+                                                child.wait().await
+                                            }));
+                                            cx.waker().wake_by_ref();
+                                            return Poll::Pending;
+                                        }
+                                        Err(e) => {
+                                            this.done = true;
+                                            if let Some(ref path) = this.temp_env_file {
+                                                let _ = std::fs::remove_file(path);
                                             }
-                                            Err(e) => {
-                                                this.done = true;
-                                                if let Some(ref path) = this.temp_env_file {
-                                                    let _ = std::fs::remove_file(path);
-                                                }
-                                                return Poll::Ready(Some(Err(e)));
-                                            }
+                                            return Poll::Ready(Some(Err(e)));
                                         }
                                     }
                                 }
@@ -5134,6 +5171,154 @@ mod tests {
                 "--env-file", "runtime.env", "logs", "--tail", "15", "--", "preflight"]);
             assert_eq!(cmd.get_current_dir(), Some(work_dir));
         }
+    }
+
+    const STALE_ENDPOINT: &str = "Error response from daemon: endpoint with name web-1 already exists in network work_default";
+
+    #[test]
+    fn stale_endpoints_are_read_only_from_docker_error_lines() {
+        let parse = |lines: &[&str]| parse_endpoint_errors(&lines.iter().map(|l| l.to_string()).collect());
+        let pair = |network: &str, container: &str| (network.to_string(), container.to_string());
+
+        assert_eq!(parse(&[
+            " Container web-1  Starting",
+            STALE_ENDPOINT,
+            "Error response from daemon: failed to set up container networking: \
+             endpoint with name db_1.x already exists in network backend ",
+            STALE_ENDPOINT,
+        ]), [pair("work_default", "web-1"), pair("backend", "db_1.x")]);
+
+        for line in [
+            "",
+            "endpoint with name web-1 already exists in network work_default",
+            "web-1: Error response from daemon: endpoint with name web-1 already exists in network work_default",
+            "Error response from daemon: other text: endpoint with name web-1 already exists in network work_default",
+            "Error response from daemon: endpoint with name web-1 already exists in network work_default and more",
+            "Error response from daemon: endpoint with name  already exists in network work_default",
+            "Error response from daemon: endpoint with name web-1 already exists in network ",
+            "Error response from daemon: endpoint with name web 1 already exists in network work_default",
+            "Error response from daemon: endpoint with name -web already exists in network work_default",
+            "Error response from daemon: endpoint with name web-1 already exists in network --force",
+            "Error response from daemon: endpoint with name web/1 already exists in network work_default",
+            "Error response from daemon: endpoint with name web;1 already exists in network work_default",
+            "Error response from daemon: endpoint with name web-1 already exists in network $work",
+        ] {
+            assert_eq!(parse(&[line]), [], "{}", line);
+        }
+    }
+
+    /// The docker calls that clearing endpoint `web-1` of project `work` makes
+    /// when the container lookup prints `lookup` and exits with `code`.
+    async fn clear_endpoint_calls(lookup: &str, code: u8) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("cm-endpoint-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = format!(
+            "#!/bin/sh\nprintf '%s|' \"$@\" >> {log}\necho >> {log}\n\
+             [ \"$1\" = container ] || exit 1\ncat {lookup}\nexit {code}\n",
+            log = dir.join("log").display(), lookup = dir.join("lookup").display(), code = code,
+        );
+        std::fs::write(dir.join("lookup"), format!("{}\n", lookup)).unwrap();
+        // Another process writes the script: a file this process had open for
+        // writing can still be open in a child of a parallel test when it is
+        // run ("Text file busy").
+        let written = std::process::Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", docker.as_str()])
+            .arg(dir.join("docker"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+
+        let mut cmd = clear_endpoint_cmd("work", "work default", "web 1");
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "{}", lookup);
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{}", lookup);
+        let calls = std::fs::read_to_string(dir.join("log")).unwrap().lines().skip(1).map(String::from).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        calls
+    }
+
+    #[tokio::test]
+    async fn clearing_an_endpoint_only_touches_the_projects_own_container() {
+        let remove = "rm|-f|--|web 1|";
+        let disconnect = "network|disconnect|--force|--|work default|web 1|";
+        // The container is in this project, or it is already gone.
+        assert_eq!(clear_endpoint_calls("work", 0).await, [remove, disconnect]);
+        assert_eq!(clear_endpoint_calls("Error response from daemon: No such container: web 1", 1).await, [disconnect]);
+        // Another project, no project, or a lookup that fails for another reason.
+        for (lookup, code) in [("other", 0), ("", 0), ("worker", 0), ("Cannot connect to the Docker daemon", 1), ("work", 1)] {
+            assert_eq!(clear_endpoint_calls(lookup, code).await, [] as [&str; 0], "{}", lookup);
+        }
+    }
+
+    /// A stream of shell `phases`, set up for the retry that a real `up` gets.
+    fn stream_with_endpoint_retry(phases: &[&str]) -> NdjsonStream {
+        let mut commands: VecDeque<AsyncCommand> = phases.iter().map(|phase| {
+            let mut cmd = AsyncCommand::new("sh");
+            cmd.args(["-c", phase]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            cmd
+        }).collect();
+        let mut child = commands.pop_front().unwrap().spawn().unwrap();
+        NdjsonStream {
+            stdout: child.stdout.take().map(|s| BufReader::new(s).lines()),
+            stderr: child.stderr.take().map(|s| BufReader::new(s).lines()),
+            wait_fut: Some(Box::pin(async move { child.wait().await })),
+            pending_commands: commands,
+            temp_env_file: None,
+            done: false,
+            compose_guard: None,
+            completion: None,
+            stderr_tail: VecDeque::new(),
+            endpoint_retry: Some(EndpointRetry {
+                work_dir: PathBuf::from("/app/work"),
+                project: "work".into(),
+                up_args: vec!["up".into(), "-d".into()],
+                file: "web.yaml".into(),
+                env_files: vec![],
+                services: vec!["web".into()],
+                temp_env_file: None,
+            }),
+            dry_run_lines: None,
+            pending_terminal: None,
+            staged: None,
+            plan_files: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_endpoints_are_cleared_only_after_a_failed_up() {
+        use futures::StreamExt;
+        let report = format!("echo '{}' >&2;", STALE_ENDPOINT);
+        for phases in [
+            // an earlier phase fails and reports an endpoint
+            vec![format!("{report} exit 1"), "exit 0".into()],
+            // an earlier phase reports it, then `up` fails for another reason
+            vec![format!("{report} exit 0"), "echo 'port is already allocated' >&2; exit 1".into()],
+            // `up` reports it but succeeds
+            vec!["exit 0".into(), format!("{report} exit 0")],
+        ] {
+            let phases: Vec<&str> = phases.iter().map(String::as_str).collect();
+            let mut stream = stream_with_endpoint_retry(&phases);
+            while stream.next().await.is_some() {}
+            assert!(stream.endpoint_retry.is_some(), "recovered after {:?}", phases);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_up_clears_each_endpoint_then_retries_once() {
+        let mut stream = stream_with_endpoint_retry(&["exit 0"]);
+        stream.stderr_tail.extend([STALE_ENDPOINT.to_string(), STALE_ENDPOINT.to_string()]);
+        let commands = stream.endpoint_recovery().unwrap();
+        let args = |cmd: &AsyncCommand| -> Vec<String> {
+            cmd.as_std().get_args().map(|a| a.to_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].as_std().get_program(), "sh");
+        assert_eq!(args(&commands[0]), ["-c", CLEAR_ENDPOINT_SCRIPT, "sh", "work", "work_default", "web-1"]);
+        assert_eq!(commands[1].as_std().get_program(), "docker");
+        assert_eq!(args(&commands[1]), ["compose", "-p", "work", "-f", "web.yaml", "up", "-d", "--", "web"]);
+        // The retry is used at most once.
+        assert!(stream.endpoint_recovery().is_none());
     }
 
     #[test]
