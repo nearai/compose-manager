@@ -472,6 +472,9 @@ struct AppState {
     /// Base URL of the GitHub REST API (`GITHUB_API_BASE`). Not configurable;
     /// tests point it at a local server.
     github_api_base: url::Url,
+    /// Base URL that compose files are downloaded from (`GITHUB_RAW_BASE`). Not
+    /// configurable either.
+    github_raw_base: url::Url,
     /// Default branch of the repository, looked up on first use and kept for
     /// the life of the process.
     default_branch: OnceCell<String>,
@@ -946,7 +949,14 @@ struct TagInfo {
     commit_sha: String,
 }
 
+impl From<GitHubCommit> for TagInfo {
+    fn from(commit: GitHubCommit) -> Self {
+        TagInfo { commit_date: commit.commit.committer.date, commit_sha: commit.sha }
+    }
+}
+
 const GITHUB_API_BASE: &str = "https://api.github.com/";
+const GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com/";
 
 /// `<api base>/repos/<owner>/<repo>` followed by `segments`, each pushed as one
 /// path segment.
@@ -962,45 +972,38 @@ fn repo_api_url<'a>(state: &AppState, segments: impl IntoIterator<Item = &'a str
     Ok(url)
 }
 
-async fn get_tag_info(state: &AppState, tag: &str) -> Result<TagInfo> {
-    let url = repo_api_url(state, std::iter::once("commits").chain(tag.split('/')))?;
-
-    let resp = state.http.get(url)
-        .header("User-Agent", "compose-manager")
-        .send().await
-        .context("Failed to query GitHub API")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("tag not found: {}", tag));
-    }
-
-    let commit: GitHubCommit = resp.json().await
-        .context("Failed to parse GitHub response")?;
-
-    Ok(TagInfo {
-        commit_date: commit.commit.committer.date,
-        commit_sha: commit.sha,
-    })
+/// Resolves `tag` (a tag, branch or commit) to its commit: 400 when it does not
+/// exist, 502 when GitHub could not answer.
+async fn get_tag_info(state: &AppState, tag: &str) -> Result<TagInfo, (StatusCode, String)> {
+    const WHAT: &str = "the tag";
+    // The whole tag is one path segment. Split at its slashes, a tag that ends
+    // in `/status`, for example, would ask for something other than a commit.
+    let url = repo_api_url(state, ["commits", tag]).map_err(|e| github_unavailable(WHAT, e))?;
+    // GitHub answers 422 here for a ref that does not exist. A 404 means it
+    // cannot show the repository at all.
+    let commit: GitHubCommit = github_get(state, url, WHAT, reqwest::StatusCode::UNPROCESSABLE_ENTITY).await?
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("tag not found: {}", tag)))?;
+    ensure_commit_sha(&commit.sha).map_err(|e| github_unavailable(WHAT, e))?;
+    Ok(commit.into())
 }
 
-async fn validate_tag(state: &AppState, tag: &str) -> Result<TagInfo, (StatusCode, String)> {
-    let tag_info = get_tag_info(state, tag).await.map_err(|e| {
-        let code = if e.to_string().contains("not found") {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        (code, e.to_string())
-    })?;
-
-    let min_age = Timestamp::now() - SignedDuration::from_hours(state.min_tag_age_hours);
-    if tag_info.commit_date > min_age {
+/// Requires a commit to be at least `min_tag_age_hours` old. No commit is old
+/// enough when that age is too large to compute.
+fn ensure_min_age(state: &AppState, tag_info: &TagInfo) -> Result<(), (StatusCode, String)> {
+    let newest_allowed = SignedDuration::try_from_hours(state.min_tag_age_hours)
+        .and_then(|min_age| Timestamp::now().checked_sub(min_age).ok());
+    if newest_allowed.is_none_or(|newest| tag_info.commit_date > newest) {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("tag too recent: {} is less than {} hours old", tag_info.commit_date, state.min_tag_age_hours),
         ));
     }
+    Ok(())
+}
 
+async fn validate_tag(state: &AppState, tag: &str) -> Result<TagInfo, (StatusCode, String)> {
+    let tag_info = get_tag_info(state, tag).await?;
+    ensure_min_age(state, &tag_info)?;
     Ok(tag_info)
 }
 
@@ -1013,6 +1016,7 @@ struct GitHubRepo {
 struct GitHubComparison {
     status: String,
     behind_by: u64,
+    base_commit: GitHubCommit,
     merge_base_commit: GitHubCommitRef,
 }
 
@@ -1033,19 +1037,21 @@ fn github_unavailable(what: &str, detail: impl std::fmt::Display) -> (StatusCode
     (StatusCode::BAD_GATEWAY, format!("could not check {}: {}", what, detail))
 }
 
-/// Reads one GitHub API resource as JSON. `None` when GitHub answers 404; any
-/// other failure is a 502 that names what could not be checked.
+/// Reads one GitHub API resource as JSON. `None` when GitHub answers `missing`,
+/// its status for something that does not exist; any other failure is a 502
+/// that names what could not be checked.
 async fn github_get<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: url::Url,
     what: &str,
+    missing: reqwest::StatusCode,
 ) -> Result<Option<T>, (StatusCode, String)> {
     let resp = state.http.get(url)
         .header("User-Agent", "compose-manager")
         .send().await
         .map_err(|_| github_unavailable(what, "GitHub API request failed"))?;
     let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
+    if status == missing {
         return Ok(None);
     }
     if !status.is_success() {
@@ -1064,7 +1070,7 @@ async fn default_branch(state: &AppState) -> Result<&str, (StatusCode, String)> 
         .default_branch
         .get_or_try_init(|| async {
             let url = repo_api_url(state, []).map_err(|e| github_unavailable(WHAT, e))?;
-            let repo: GitHubRepo = github_get(state, url, WHAT).await?
+            let repo: GitHubRepo = github_get(state, url, WHAT, reqwest::StatusCode::NOT_FOUND).await?
                 .ok_or_else(|| github_unavailable(WHAT, "GitHub API returned HTTP 404"))?;
             if !is_usable_branch_name(&repo.default_branch) {
                 return Err(github_unavailable(WHAT, "unexpected branch name from GitHub"));
@@ -1090,7 +1096,7 @@ async fn default_branch_head(state: &AppState, branch: &str) -> Result<String, (
     const WHAT: &str = "the head of the default branch";
     let url = repo_api_url(state, ["git", "ref", "heads"].into_iter().chain(branch.split('/')))
         .map_err(|e| github_unavailable(WHAT, e))?;
-    let head: GitHubRef = github_get(state, url, WHAT).await?
+    let head: GitHubRef = github_get(state, url, WHAT, reqwest::StatusCode::NOT_FOUND).await?
         .ok_or_else(|| github_unavailable(WHAT, format!("branch '{}' not found", branch)))?;
     if head.name.strip_prefix("refs/heads/") != Some(branch) {
         return Err(github_unavailable(WHAT, "unexpected ref from GitHub"));
@@ -1110,10 +1116,11 @@ fn comparison_contains(cmp: &GitHubComparison, sha: &str) -> bool {
 
 /// Requires the commit `sha` (what `tag` resolved to) to be on the default
 /// branch of the configured repository: the branch head or one of its
-/// ancestors. Anything GitHub does not positively confirm is refused: 400 when
-/// the commit is not on the branch, 502 when the check itself could not be
-/// completed.
-async fn ensure_on_default_branch(state: &AppState, tag: &str, sha: &str) -> Result<(), (StatusCode, String)> {
+/// ancestors. Returns that commit as the comparison describes it. Anything
+/// GitHub does not positively confirm is refused: 400 when the commit is not
+/// on the branch, 502 when the check itself could not be completed or the
+/// comparison is not about `sha`.
+async fn ensure_on_default_branch(state: &AppState, tag: &str, sha: &str) -> Result<TagInfo, (StatusCode, String)> {
     const WHAT: &str = "the tag against the default branch";
     ensure_commit_sha(sha).map_err(|e| github_unavailable(WHAT, e))?;
     let branch = default_branch(state).await?;
@@ -1126,10 +1133,15 @@ async fn ensure_on_default_branch(state: &AppState, tag: &str, sha: &str) -> Res
         .map_err(|e| github_unavailable(WHAT, e))?;
     url.query_pairs_mut().append_pair("per_page", "1").append_pair("page", "2");
 
-    // No comparison (404) means GitHub finds no common history.
-    let cmp: Option<GitHubComparison> = github_get(state, url, WHAT).await?;
-    if cmp.is_some_and(|cmp| comparison_contains(&cmp, sha)) {
-        return Ok(());
+    // No comparison (404) means GitHub finds no such commit or no common history.
+    let cmp: Option<GitHubComparison> = github_get(state, url, WHAT, reqwest::StatusCode::NOT_FOUND).await?;
+    if let Some(cmp) = cmp {
+        if cmp.base_commit.sha != sha {
+            return Err(github_unavailable(WHAT, "unexpected base commit from GitHub"));
+        }
+        if comparison_contains(&cmp, sha) {
+            return Ok(cmp.base_commit.into());
+        }
     }
     Err((
         StatusCode::BAD_REQUEST,
@@ -1138,10 +1150,17 @@ async fn ensure_on_default_branch(state: &AppState, tag: &str, sha: &str) -> Res
 }
 
 /// Resolves the `tag` of a deploy request: everything `validate_tag` checks,
-/// and the commit must be on the repository's default branch.
+/// and the commit must be on the repository's default branch. A full commit
+/// SHA already names its commit, so it needs no lookup: its date comes from the
+/// comparison, which must be about exactly that commit.
 async fn validate_deploy_tag(state: &AppState, tag: &str) -> Result<TagInfo, (StatusCode, String)> {
-    let tag_info = validate_tag(state, tag).await?;
-    ensure_on_default_branch(state, tag, &tag_info.commit_sha).await?;
+    let sha = if is_commit_sha(tag) {
+        tag.to_owned()
+    } else {
+        validate_tag(state, tag).await?.commit_sha
+    };
+    let tag_info = ensure_on_default_branch(state, tag, &sha).await?;
+    ensure_min_age(state, &tag_info)?;
     Ok(tag_info)
 }
 
@@ -1250,17 +1269,17 @@ fn validate_request_paths(tag: Option<&str>, file: Option<&str>) -> Result<(), (
     Ok(())
 }
 
-/// Builds the raw.githubusercontent.com URL from validated parts, pushing each
+/// Builds the download URL under `base` from validated parts, pushing each
 /// segment individually so nothing can be re-normalized into another path.
-fn raw_file_url(owner: &str, repo: &str, reference: &str, file: &str) -> Result<url::Url> {
+fn raw_file_url(base: &url::Url, owner: &str, repo: &str, reference: &str, file: &str) -> Result<url::Url> {
     validate_tag_name(reference).map_err(|m| anyhow!(m))?;
     validate_compose_file(file).map_err(|m| anyhow!(m))?;
-    push_raw_segments(owner, repo, reference, file)
+    push_raw_segments(base, owner, repo, reference, file)
 }
 
 /// Segment-pushing URL builder, without input validation (tested directly).
-fn push_raw_segments(owner: &str, repo: &str, reference: &str, file: &str) -> Result<url::Url> {
-    let mut u = url::Url::parse("https://raw.githubusercontent.com/").expect("static url");
+fn push_raw_segments(base: &url::Url, owner: &str, repo: &str, reference: &str, file: &str) -> Result<url::Url> {
+    let mut u = base.clone();
     {
         let mut seg = u.path_segments_mut().map_err(|_| anyhow!("cannot-be-a-base url"))?;
         seg.push(owner).push(repo);
@@ -1346,20 +1365,30 @@ async fn write_target_file(work_dir: &Path, target: &Path, content: &str) -> Res
     Ok(())
 }
 
-/// Maps a GitHub raw-content status to a result; anything non-2xx is an error.
-fn check_fetch_status(status: reqwest::StatusCode, path: &str, tag: &str) -> Result<()> {
+/// Maps a GitHub raw-content status to a result: 400 when the file does not
+/// exist at the tag, 502 for anything else but a 200. Other successes, such as
+/// 204 or 206, do not carry the whole file.
+fn check_fetch_status(status: reqwest::StatusCode, path: &str, tag: &str) -> Result<(), (StatusCode, String)> {
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(anyhow!("file '{}' not found at tag '{}'", path, tag));
+        return Err((StatusCode::BAD_REQUEST, format!("file '{}' not found at tag '{}'", path, tag)));
     }
-    if !status.is_success() {
-        return Err(anyhow!("failed to fetch file '{}' at tag '{}': HTTP {}", path, tag, status));
+    if status != reqwest::StatusCode::OK {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("failed to fetch file '{}' at tag '{}': HTTP {}", path, tag, status.as_u16()),
+        ));
     }
     Ok(())
 }
 
+/// True for a full commit SHA: exactly 40 lowercase hex characters.
+fn is_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A resolved commit SHA must be exactly 40 lowercase hex characters.
 fn ensure_commit_sha(sha: &str) -> Result<()> {
-    if sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if is_commit_sha(sha) {
         Ok(())
     } else {
         Err(anyhow!("unexpected commit identifier from GitHub"))
@@ -1367,17 +1396,21 @@ fn ensure_commit_sha(sha: &str) -> Result<()> {
 }
 
 /// Fetches `path` at commit `sha`; `tag` is only used in user-facing messages.
-async fn fetch_github_file(state: &AppState, tag: &str, sha: &str, path: &str) -> Result<String> {
-    ensure_commit_sha(sha)?;
-    let url = raw_file_url(&state.github_owner, &state.github_repo_name, sha, path)?;
+/// 400 for a bad path or a file that does not exist, 502 when GitHub could not
+/// serve the file.
+async fn fetch_github_file(state: &AppState, tag: &str, sha: &str, path: &str) -> Result<String, (StatusCode, String)> {
+    let url = ensure_commit_sha(sha)
+        .and_then(|()| raw_file_url(&state.github_raw_base, &state.github_owner, &state.github_repo_name, sha, path))
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let resp = state.http.get(url)
         .send().await
-        .context("Failed to fetch file from GitHub")?;
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "Failed to fetch file from GitHub".to_string()))?;
 
     check_fetch_status(resp.status(), path, tag)?;
 
-    resp.text().await.context("Failed to read file content")
+    resp.text().await
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "Failed to read file content".to_string()))
 }
 
 // --- Auth ---
@@ -2644,7 +2677,7 @@ async fn compose_up(
     // Fetch the compose file from GitHub at the resolved commit.
     let content = match fetch_github_file(&state, &payload.tag, &tag_info.commit_sha, &file).await {
         Ok(c) => c,
-        Err(e) => return err_response(StatusCode::BAD_REQUEST, e.to_string()),
+        Err((code, msg)) => return err_response(code, msg),
     };
 
     let file_sha256 = hex::encode(sha2::Sha256::digest(content.as_bytes()));
@@ -4735,6 +4768,7 @@ async fn main() -> Result<()> {
         github_owner,
         github_repo_name,
         github_api_base: url::Url::parse(GITHUB_API_BASE).expect("static url"),
+        github_raw_base: url::Url::parse(GITHUB_RAW_BASE).expect("static url"),
         default_branch: OnceCell::new(),
         min_tag_age_hours,
         work_dir,
@@ -4952,11 +4986,15 @@ mod tests {
         }
     }
 
+    fn raw_base() -> url::Url {
+        url::Url::parse(GITHUB_RAW_BASE).unwrap()
+    }
+
     #[test]
     fn raw_url_matches_expected_for_valid_input() {
-        let u = raw_file_url("nearai", "cvm-compose-files", "v1.2.3", "prod/GLM-5.3.yaml").unwrap();
+        let u = raw_file_url(&raw_base(), "nearai", "cvm-compose-files", "v1.2.3", "prod/GLM-5.3.yaml").unwrap();
         assert_eq!(u.as_str(), "https://raw.githubusercontent.com/nearai/cvm-compose-files/v1.2.3/prod/GLM-5.3.yaml");
-        let u = raw_file_url("o", "r", "release/v1", "a/b.yml").unwrap();
+        let u = raw_file_url(&raw_base(), "o", "r", "release/v1", "a/b.yml").unwrap();
         assert_eq!(u.as_str(), "https://raw.githubusercontent.com/o/r/release/v1/a/b.yml");
     }
 
@@ -4966,7 +5004,7 @@ mod tests {
             ("v1", "../x.yml"), ("v1", "a/../../b"), ("v1", "%2e%2e/%2e%2e/x"),
             ("../other/repo", "a.yml"), ("v1/..", "a.yml"), ("v1", "/etc/x"), ("v1", "a?b=c"),
         ] {
-            match raw_file_url("o", "r", tag, file) {
+            match raw_file_url(&raw_base(), "o", "r", tag, file) {
                 Err(_) => {}
                 Ok(u) => {
                     assert_eq!(u.host_str(), Some("raw.githubusercontent.com"));
@@ -4984,7 +5022,7 @@ mod tests {
             ("v1", "../x.yml"), ("v1", "a/../../../b"), ("v1", "%2e%2e/%2e%2e/x"),
             ("../../evil/repo", "a.yml"), ("v1/%2e%2e", "a.yml"), ("v1", "a?b#c"), ("v1", "a\\..\\b"),
         ] {
-            let u = push_raw_segments("o", "r", reference, file).unwrap();
+            let u = push_raw_segments(&raw_base(), "o", "r", reference, file).unwrap();
             assert_eq!(u.host_str(), Some("raw.githubusercontent.com"), "{}", u);
             assert!(u.path().starts_with("/o/r/"), "escaped: {}", u);
             assert!(u.query().is_none() && u.fragment().is_none(), "{}", u);
@@ -4993,13 +5031,20 @@ mod tests {
     }
 
     #[test]
-    fn fetch_status_non_success_is_error() {
+    fn fetch_status_is_400_for_a_missing_file_and_502_for_other_failures() {
         use reqwest::StatusCode as S;
         assert!(check_fetch_status(S::OK, "f", "t").is_ok());
-        let nf = check_fetch_status(S::NOT_FOUND, "f.yml", "v1").unwrap_err().to_string();
-        assert!(nf.contains("not found at tag 'v1'"));
-        for st in [S::FORBIDDEN, S::TOO_MANY_REQUESTS, S::INTERNAL_SERVER_ERROR, S::BAD_GATEWAY] {
-            assert!(check_fetch_status(st, "f", "t").is_err());
+        let (code, msg) = check_fetch_status(S::NOT_FOUND, "f.yml", "v1").unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("not found at tag 'v1'"));
+        // A 204 or 206 does not carry the whole file.
+        for st in [
+            S::NO_CONTENT, S::PARTIAL_CONTENT,
+            S::FORBIDDEN, S::TOO_MANY_REQUESTS, S::INTERNAL_SERVER_ERROR, S::BAD_GATEWAY,
+        ] {
+            let (code, msg) = check_fetch_status(st, "f", "t").unwrap_err();
+            assert_eq!(code, StatusCode::BAD_GATEWAY);
+            assert!(msg.ends_with(&format!("HTTP {}", st.as_u16())), "{}", msg);
         }
     }
 
@@ -5084,13 +5129,17 @@ mod tests {
     }
 
     async fn post_json(path: &str, body: &str) -> (StatusCode, String) {
+        post_json_to(make_test_state(), path, body).await
+    }
+
+    async fn post_json_to(state: Arc<AppState>, path: &str, body: &str) -> (StatusCode, String) {
         use tower::ServiceExt;
         let app = Router::new()
             .route("/compose/up", post(compose_up))
             .route("/compose/down", post(compose_down))
             .route("/compose/logs", post(compose_logs))
             .route("/docker/restart", post(docker_restart))
-            .with_state(make_test_state());
+            .with_state(state);
         let req = axum::http::Request::builder()
             .method("POST")
             .uri(path)
@@ -5100,7 +5149,7 @@ mod tests {
             .unwrap();
         let resp = tokio::time::timeout(std::time::Duration::from_secs(5), app.oneshot(req))
             .await
-            .expect("handler must reject before any network call")
+            .expect("handler must answer without an outside network call")
             .unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
@@ -6649,6 +6698,7 @@ mod tests {
             github_owner: "test".into(),
             github_repo_name: "test".into(),
             github_api_base: url::Url::parse(GITHUB_API_BASE).unwrap(),
+            github_raw_base: url::Url::parse(GITHUB_RAW_BASE).unwrap(),
             default_branch: OnceCell::new(),
             min_tag_age_hours: 0,
             work_dir: PathBuf::from("/tmp/compose-manager-test"),
@@ -6974,14 +7024,33 @@ Build cache usage: 0B
     const NOT_COMPARABLE: &str = "5555555555555555555555555555555555555555";
     /// A commit for which the comparison endpoint fails.
     const COMPARE_FAILS: &str = "6666666666666666666666666666666666666666";
+    /// A new commit on the default branch; the tag `v2.0.0` points at it.
+    const MAIN_NEW: &str = "7777777777777777777777777777777777777777";
+    /// A commit on the default branch whose SHA contains letters.
+    const MAIN_HEX: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    /// Commits for which the comparison names another base commit, none, or
+    /// one without a date.
+    const OTHER_BASE: &str = "8888888888888888888888888888888888888888";
+    const NO_BASE: &str = "9999999999999999999999999999999999999999";
+    const NO_BASE_DATE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     /// Default branch names for which the fake ref lookup answers oddly.
     const MISSING_BRANCH: &str = "missing";
     const OTHER_REF: &str = "other-ref";
     const SHORT_SHA: &str = "short-sha";
 
-    /// Answers the four GitHub REST calls made for repository `o/r`. The
-    /// comparison is only known between two commits, never by branch name.
+    /// A commit as GitHub describes it. Every commit is from 2020 except
+    /// `MAIN_NEW`, which was just made.
+    fn fake_commit(sha: &str) -> serde_json::Value {
+        let date = if sha == MAIN_NEW { Timestamp::now().to_string() } else { "2020-01-01T00:00:00Z".into() };
+        serde_json::json!({"sha": sha, "commit": {"committer": {"date": date}}})
+    }
+
+    /// Answers the four GitHub REST calls made for repository `o/r`. A ref that
+    /// does not exist is 422 for a commit lookup and 404 for the other calls.
+    /// A commit is only looked up by one path segment, as more segments can
+    /// name something else, such as the commit's status. The comparison is only
+    /// known between two commits, never by branch name.
     fn fake_github_response(path: &str, default_branch: &str) -> Response {
         let ok = |v: serde_json::Value| Json(v).into_response();
         let Some(rest) = path.strip_prefix("/repos/o/r") else {
@@ -6990,18 +7059,24 @@ Build cache usage: 0B
         if rest.is_empty() {
             return ok(serde_json::json!({"default_branch": default_branch}));
         }
-        if let Some(reference) = rest.strip_prefix("/commits/") {
-            let sha = match reference {
-                "v1.2.3" => MAIN_OLD,
+        if let Some(segment) = rest.strip_prefix("/commits/") {
+            if segment.contains('/') {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let reference = segment.replace("%2F", "/");
+            let sha = match reference.as_str() {
+                "v1.2.3" | "release/v1" => MAIN_OLD,
+                "v2.0.0" => MAIN_NEW,
                 "main" => MAIN_HEAD,
                 "feature" => SIDE_BRANCH,
-                MAIN_HEAD | MAIN_OLD | SIDE_BRANCH | AHEAD_OF_MAIN | NOT_COMPARABLE | COMPARE_FAILS => reference,
-                _ => return StatusCode::NOT_FOUND.into_response(),
+                "other-base" => OTHER_BASE,
+                "short-id" => &MAIN_HEX[..7],
+                "empty-id" => "",
+                MAIN_HEAD | MAIN_OLD | MAIN_NEW | SIDE_BRANCH | AHEAD_OF_MAIN | NOT_COMPARABLE | COMPARE_FAILS => &reference,
+                _ if reference == MAIN_HEX.to_uppercase() || reference == MAIN_HEX[..7] => MAIN_HEX,
+                _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
             };
-            return ok(serde_json::json!({
-                "sha": sha,
-                "commit": {"committer": {"date": "2020-01-01T00:00:00Z"}},
-            }));
+            return ok(fake_commit(sha));
         }
         if let Some(branch) = rest.strip_prefix("/git/ref/heads/") {
             if branch != default_branch || branch == MISSING_BRANCH {
@@ -7017,44 +7092,65 @@ Build cache usage: 0B
             };
             let (status, behind_by, merge_base) = match sha {
                 MAIN_HEAD => ("identical", 0, MAIN_HEAD),
-                MAIN_OLD => ("ahead", 0, MAIN_OLD),
+                MAIN_OLD | MAIN_NEW | MAIN_HEX | OTHER_BASE | NO_BASE | NO_BASE_DATE => ("ahead", 0, sha),
                 SIDE_BRANCH => ("diverged", 2, MAIN_OLD),
                 AHEAD_OF_MAIN => ("behind", 1, MAIN_HEAD),
                 COMPARE_FAILS => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 _ => return StatusCode::NOT_FOUND.into_response(),
             };
-            return ok(serde_json::json!({
+            let mut comparison = serde_json::json!({
                 "status": status,
                 "ahead_by": 7,
                 "behind_by": behind_by,
+                "base_commit": fake_commit(if sha == OTHER_BASE { MAIN_OLD } else { sha }),
                 "merge_base_commit": {"sha": merge_base},
-            }));
+            });
+            match sha {
+                NO_BASE => drop(comparison.as_object_mut().unwrap().remove("base_commit")),
+                NO_BASE_DATE => comparison["base_commit"]["commit"]["committer"] = serde_json::Value::Null,
+                _ => {}
+            }
+            return ok(comparison);
         }
         StatusCode::NOT_FOUND.into_response()
     }
 
-    /// A test state whose GitHub API is a local server for repository `o/r`,
-    /// plus the path and query of every request that server received. The
-    /// first `failing_repo_lookups` default-branch lookups answer 503.
+    /// A test state whose GitHub API and compose file downloads go to a local
+    /// server for repository `o/r`, plus the path and query of every request
+    /// that server received. It has no files to download. The first
+    /// `failing_repo_lookups` default-branch lookups answer 503.
     async fn fake_github(
         default_branch: &'static str,
         failing_repo_lookups: usize,
     ) -> (Arc<AppState>, Arc<StdMutex<Vec<String>>>) {
+        fake_github_failing(default_branch, move |earlier, path| {
+            let lookups = earlier.iter().filter(|r| r.as_str() == "/repos/o/r").count();
+            (path == "/repos/o/r" && lookups < failing_repo_lookups).then_some(StatusCode::SERVICE_UNAVAILABLE)
+        })
+        .await
+    }
+
+    /// Like `fake_github`, but `fail` sees the earlier requests and the path of
+    /// this one, and may answer with a status instead.
+    async fn fake_github_failing(
+        default_branch: &'static str,
+        fail: impl Fn(&[String], &str) -> Option<StatusCode> + Clone + Send + Sync + 'static,
+    ) -> (Arc<AppState>, Arc<StdMutex<Vec<String>>>) {
         let requests = Arc::new(StdMutex::new(Vec::<String>::new()));
         let seen = requests.clone();
         let app = Router::new().fallback(move |uri: axum::http::Uri| {
-            let seen = seen.clone();
+            let (seen, fail) = (seen.clone(), fail.clone());
             async move {
-                let earlier_lookups = {
+                let failure = {
                     let mut seen = seen.lock().unwrap();
-                    let n = seen.iter().filter(|r| r.as_str() == "/repos/o/r").count();
+                    let failure = fail(&seen, uri.path());
                     seen.push(uri.path_and_query().map(|p| p.to_string()).unwrap_or_default());
-                    n
+                    failure
                 };
-                if uri.path() == "/repos/o/r" && earlier_lookups < failing_repo_lookups {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                match failure {
+                    Some(status) => status.into_response(),
+                    None => fake_github_response(uri.path(), default_branch),
                 }
-                fake_github_response(uri.path(), default_branch)
             }
         });
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -7068,6 +7164,7 @@ Build cache usage: 0B
         config.github_owner = "o".into();
         config.github_repo_name = "r".into();
         config.github_api_base = url::Url::parse(&base).unwrap();
+        config.github_raw_base = config.github_api_base.clone();
         config.http = reqwest::Client::builder().no_proxy().build().unwrap();
         (state, requests)
     }
@@ -7094,6 +7191,9 @@ Build cache usage: 0B
         assert_eq!(requests.iter().filter(|r| **r == compare_request(MAIN_OLD)).count(), 2);
         assert_eq!(requests.iter().filter(|r| **r == compare_request(MAIN_HEAD)).count(), 2);
         assert_eq!(requests.iter().filter(|r| r.starts_with("/repos/o/r/compare/")).count(), 4);
+        // Only the tag and the branch name need a commit lookup.
+        let lookups: Vec<_> = requests.iter().filter(|r| r.starts_with("/repos/o/r/commits/")).collect();
+        assert_eq!(lookups, ["/repos/o/r/commits/v1.2.3", "/repos/o/r/commits/main"]);
         // The default branch name is looked up once, its head for every request.
         assert_eq!(requests.iter().filter(|r| r.as_str() == "/repos/o/r").count(), 1);
         assert_eq!(requests.iter().filter(|r| **r == head_request("main")).count(), 4);
@@ -7144,6 +7244,224 @@ Build cache usage: 0B
     }
 
     #[tokio::test]
+    async fn full_sha_is_refused_unless_the_comparison_is_about_it() {
+        for sha in [OTHER_BASE, NO_BASE, NO_BASE_DATE] {
+            let (state, requests) = fake_github("main", 0).await;
+            let (code, msg) = validate_deploy_tag(&state, sha).await.err().expect(sha);
+            assert_eq!(code, StatusCode::BAD_GATEWAY, "{}: {}", sha, msg);
+            assert!(requests.lock().unwrap().contains(&compare_request(sha)));
+        }
+        // The same check applies after a commit lookup.
+        let (state, _) = fake_github("main", 0).await;
+        let (code, msg) = validate_deploy_tag(&state, "other-base").await.err().unwrap();
+        assert_eq!(code, StatusCode::BAD_GATEWAY, "{}", msg);
+    }
+
+    #[tokio::test]
+    async fn only_a_lowercase_full_sha_skips_the_commit_lookup() {
+        let (state, requests) = fake_github("main", 0).await;
+        assert_eq!(validate_deploy_tag(&state, MAIN_HEX).await.ok().unwrap().commit_sha, MAIN_HEX);
+        assert_eq!(*requests.lock().unwrap(), ["/repos/o/r", &head_request("main"), &compare_request(MAIN_HEX)]);
+
+        // Anything else is resolved by GitHub, and the SHA it resolves to is used.
+        for tag in [MAIN_HEX.to_uppercase(), MAIN_HEX[..7].to_string()] {
+            requests.lock().unwrap().clear();
+            assert_eq!(validate_deploy_tag(&state, &tag).await.ok().unwrap().commit_sha, MAIN_HEX, "{}", tag);
+            assert_eq!(
+                *requests.lock().unwrap(),
+                [format!("/repos/o/r/commits/{}", tag), head_request("main"), compare_request(MAIN_HEX)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tag_that_does_not_exist_is_400_and_other_lookup_failures_are_502() {
+        let (state, requests) = fake_github("main", 0).await;
+        for result in [validate_tag(&state, "v9.9.9").await, validate_deploy_tag(&state, "v9.9.9").await] {
+            let (code, msg) = result.err().unwrap();
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{}", msg);
+            assert_eq!(msg, "tag not found: v9.9.9");
+        }
+        assert_eq!(*requests.lock().unwrap(), ["/repos/o/r/commits/v9.9.9"; 2]);
+
+        for status in [401, 403, 404, 409, 429, 500, 503] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let (state, requests) = fake_github_failing("main", move |_, path| {
+                path.starts_with("/repos/o/r/commits/").then_some(status)
+            })
+            .await;
+            for result in [validate_tag(&state, "v1.2.3").await, validate_deploy_tag(&state, "v1.2.3").await] {
+                let (code, msg) = result.err().unwrap();
+                assert_eq!(code, StatusCode::BAD_GATEWAY, "{}: {}", status, msg);
+                assert!(msg.ends_with(&format!("HTTP {}", status.as_u16())), "{}", msg);
+            }
+            // Nothing is asked after the failed lookup.
+            assert_eq!(*requests.lock().unwrap(), ["/repos/o/r/commits/v1.2.3"; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tag_with_a_slash_is_looked_up_as_one_path_segment() {
+        let (state, requests) = fake_github("main", 0).await;
+        for result in [validate_tag(&state, "release/v1").await, validate_deploy_tag(&state, "release/v1").await] {
+            assert_eq!(result.ok().map(|i| i.commit_sha).as_deref(), Some(MAIN_OLD));
+        }
+        let lookups: Vec<_> = requests.lock().unwrap().iter().filter(|r| r.contains("/commits/")).cloned().collect();
+        assert_eq!(lookups, ["/repos/o/r/commits/release%2Fv1"; 2]);
+
+        // A missing tag is "not found" whatever its last part is called.
+        for tag in ["release/v9", "release/v1/status", "v1.2.3/comments", "main/pulls"] {
+            for result in [validate_tag(&state, tag).await, validate_deploy_tag(&state, tag).await] {
+                let (code, msg) = result.err().expect(tag);
+                assert_eq!(code, StatusCode::BAD_REQUEST, "{}", msg);
+                assert_eq!(msg, format!("tag not found: {}", tag));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_without_a_full_commit_sha_is_502() {
+        for tag in ["short-id", "empty-id"] {
+            let (state, requests) = fake_github("main", 0).await;
+            for result in [validate_tag(&state, tag).await, validate_deploy_tag(&state, tag).await] {
+                let (code, msg) = result.err().expect(tag);
+                assert_eq!(code, StatusCode::BAD_GATEWAY, "{}: {}", tag, msg);
+            }
+            // Nothing is asked after the lookup.
+            assert_eq!(*requests.lock().unwrap(), [format!("/repos/o/r/commits/{}", tag), format!("/repos/o/r/commits/{}", tag)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn compose_up_changes_nothing_when_the_file_download_fails() {
+        for (status, expected) in [(404, 400), (204, 502), (206, 502), (403, 502), (429, 502), (503, 502)] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let (mut state, requests) = fake_github_failing("main", move |_, path| {
+                path.starts_with("/o/r/").then_some(status)
+            })
+            .await;
+            let work_dir = temp_work_dir();
+            std::fs::write(work_dir.join("app.yaml"), "services: {}\n").unwrap();
+            Arc::get_mut(&mut state).unwrap().work_dir = work_dir.clone();
+
+            for mode in ["", r#","dry_run":true"#, r#","materialize_only":true"#] {
+                let body = format!(r#"{{"tag":"v1.2.3","file":"app.yaml","env":{{"A":"b"}}{}}}"#, mode);
+                let (code, msg) = post_json_to(state.clone(), "/compose/up", &body).await;
+                assert_eq!(code.as_u16(), expected, "HTTP {} for {}: {}", status, body, msg);
+                // The file is read at the resolved commit.
+                assert_eq!(*requests.lock().unwrap().last().unwrap(), format!("/o/r/{}/app.yaml", MAIN_OLD));
+
+                let names: Vec<_> = std::fs::read_dir(&work_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+                assert_eq!(names, ["app.yaml"], "{}", body);
+                assert_eq!(std::fs::read_to_string(work_dir.join("app.yaml")).unwrap(), "services: {}\n");
+                assert!(state.actions.read().await.is_empty());
+                assert!(state.deployed_tag.read().unwrap().is_none());
+                assert!(state.try_acquire_compose_lock("test", None, None, vec![], None).await.is_ok());
+            }
+            std::fs::remove_dir_all(&work_dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn compose_down_only_looks_up_its_tag() {
+        let (state, requests) = fake_github("main", 0).await;
+        // `feature` is not on the default branch. The invalid `env` is only
+        // refused after the tag has been accepted.
+        let body = r#"{"tag":"feature","file":"app.yaml","env":{"not valid":"x"}}"#;
+        let (code, msg) = post_json_to(state, "/compose/down", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{}", msg);
+        assert!(msg.contains("invalid env var key"), "{}", msg);
+        assert_eq!(*requests.lock().unwrap(), ["/repos/o/r/commits/feature"]);
+    }
+
+    #[tokio::test]
+    async fn a_github_failure_at_any_step_is_502() {
+        // Requests for a new process, which also looks up the branch name.
+        for (tag, needed) in [("v1.2.3", 4), (MAIN_OLD, 3)] {
+            // The last one is a success without a body.
+            for status in [
+                StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK,
+            ] {
+                for answered in 0..=needed {
+                    let (state, requests) = fake_github_failing("main", move |earlier, _| {
+                        (earlier.len() >= answered).then_some(status)
+                    })
+                    .await;
+                    let result = validate_deploy_tag(&state, tag).await.map_err(|(code, _)| code);
+                    let sent = requests.lock().unwrap().len();
+                    if answered < needed {
+                        assert_eq!(result.err(), Some(StatusCode::BAD_GATEWAY), "{} after {}", tag, answered);
+                        assert_eq!(sent, answered + 1, "{} after {}", tag, answered);
+                    } else {
+                        assert!(result.is_ok(), "{}", tag);
+                        assert_eq!(sent, needed, "{}", tag);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_github_connection_is_502() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                drop(connection);
+            }
+        });
+        let (mut state, _) = fake_github("main", 0).await;
+        Arc::get_mut(&mut state).unwrap().github_api_base = url::Url::parse(&format!("http://{}/", addr)).unwrap();
+        for result in [
+            validate_deploy_tag(&state, "v1.2.3").await,
+            validate_deploy_tag(&state, MAIN_OLD).await,
+            validate_tag(&state, MAIN_OLD).await,
+        ] {
+            let (code, msg) = result.err().unwrap();
+            assert_eq!(code, StatusCode::BAD_GATEWAY, "{}", msg);
+            assert!(msg.ends_with("GitHub API request failed"), "{}", msg);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_is_too_recent_is_refused_by_tag_and_by_sha() {
+        let (mut state, requests) = fake_github("main", 0).await;
+        Arc::get_mut(&mut state).unwrap().min_tag_age_hours = 1;
+        let too_recent = |result: Result<TagInfo, (StatusCode, String)>| {
+            let (code, msg) = result.err().unwrap();
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{}", msg);
+            assert!(msg.starts_with("tag too recent: "), "{}", msg);
+        };
+        too_recent(validate_deploy_tag(&state, "v2.0.0").await);
+        // By tag, the commit lookup is enough to refuse it.
+        assert_eq!(*requests.lock().unwrap(), ["/repos/o/r/commits/v2.0.0"]);
+        too_recent(validate_deploy_tag(&state, MAIN_NEW).await);
+        too_recent(validate_tag(&state, MAIN_NEW).await);
+        for tag in ["v1.2.3", MAIN_OLD] {
+            assert!(validate_deploy_tag(&state, tag).await.is_ok(), "{}", tag);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_minimum_age_refuses_every_commit() {
+        // The second is too large to subtract from the current time, and the
+        // third is too large to be a duration.
+        for hours in [1_000_000, i64::from(u32::MAX), i64::MAX] {
+            let (mut state, _) = fake_github("main", 0).await;
+            Arc::get_mut(&mut state).unwrap().min_tag_age_hours = hours;
+            for result in [
+                validate_tag(&state, "v1.2.3").await,
+                validate_deploy_tag(&state, "v1.2.3").await,
+                validate_deploy_tag(&state, MAIN_OLD).await,
+            ] {
+                let (code, msg) = result.err().unwrap();
+                assert_eq!(code, StatusCode::BAD_REQUEST, "{}", msg);
+                assert!(msg.starts_with("tag too recent: "), "{}", msg);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn default_branch_with_a_slash_keeps_its_path_segments() {
         let (state, requests) = fake_github("release/2026", 0).await;
         assert!(validate_deploy_tag(&state, MAIN_OLD).await.is_ok());
@@ -7173,6 +7491,7 @@ Build cache usage: 0B
         let cmp = |status: &str, behind_by: u64, merge_base: &str| GitHubComparison {
             status: status.into(),
             behind_by,
+            base_commit: serde_json::from_value(fake_commit(MAIN_OLD)).unwrap(),
             merge_base_commit: GitHubCommitRef { sha: merge_base.into() },
         };
         assert!(comparison_contains(&cmp("ahead", 0, MAIN_OLD), MAIN_OLD));
