@@ -19,9 +19,9 @@ A minimalistic Rust HTTP service that manages Docker Compose deployments from a 
 ### POST /compose/up
 Start containers with `docker compose up -d`.
 
-**Request body (optional):**
+**Request body** (only `tag` is required):
 ```json
-{"file": "docker-compose.prod.yml"}
+{"tag": "v1.0.0", "file": "docker-compose.prod.yml"}
 ```
 
 **`tag`:** a tag, branch name or commit SHA of the configured repository. It is
@@ -34,7 +34,8 @@ refused with `502` and nothing is changed; the same goes for reading the compose
 file. This applies to every mode of `/compose/up` (apply, `dry_run`,
 `materialize_only`). The name of the default branch is looked up once per
 process; its head is read for every request. A full commit SHA (40 lowercase hex
-characters) takes one GitHub API request less than any other `tag`.
+characters) is not looked up first. When it is accepted, that takes one GitHub
+API request less than any other `tag`; when it is refused, it can take more.
 
 **`file`:** a relative path of `/`-separated components made of `[A-Za-z0-9._-]`.
 No component may start with `.`, and the first component may not be one of the
@@ -105,9 +106,9 @@ before `up`.
 ### POST /compose/down
 Stop containers with `docker compose down`.
 
-**Request body (optional):**
+**Request body** (only `tag` is required):
 ```json
-{"file": "docker-compose.prod.yml", "volumes": true}
+{"tag": "v1.0.0", "file": "docker-compose.prod.yml", "volumes": true}
 ```
 
 - `file`: Specify compose file (optional; same naming rule as `/compose/up`)
@@ -692,23 +693,27 @@ curl -k -X POST https://localhost:8080/git/checkout \
 
 # Start containers (default compose file)
 curl -k -X POST https://localhost:8080/compose/up \
-  -H "Authorization: Bearer your-secret-token"
+  -H "Authorization: Bearer your-secret-token" \
+  -H "Content-Type: application/json" \
+  -d '{"tag": "v1.0.0"}'
 
 # Start containers (specific compose file)
 curl -k -X POST https://localhost:8080/compose/up \
   -H "Authorization: Bearer your-secret-token" \
   -H "Content-Type: application/json" \
-  -d '{"file": "docker-compose.prod.yml"}'
+  -d '{"tag": "v1.0.0", "file": "docker-compose.prod.yml"}'
 
 # Stop containers
 curl -k -X POST https://localhost:8080/compose/down \
-  -H "Authorization: Bearer your-secret-token"
+  -H "Authorization: Bearer your-secret-token" \
+  -H "Content-Type: application/json" \
+  -d '{"tag": "v1.0.0"}'
 
 # Stop containers and remove volumes
 curl -k -X POST https://localhost:8080/compose/down \
   -H "Authorization: Bearer your-secret-token" \
   -H "Content-Type: application/json" \
-  -d '{"volumes": true}'
+  -d '{"tag": "v1.0.0", "volumes": true}'
 
 # Clean up unused volumes and images
 curl -k -X POST https://localhost:8080/docker/clean \
