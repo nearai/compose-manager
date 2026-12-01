@@ -27,11 +27,14 @@ Start containers with `docker compose up -d`.
 **`tag`:** a tag, branch name or commit SHA of the configured repository. It is
 resolved to a commit, and the compose file is read at that commit. The commit
 must be at least `MIN_TAG_AGE_HOURS` old and must be on the repository's default
-branch (the branch head or one of its ancestors). A tag or commit that is not on
-the default branch is refused with `400`; if GitHub cannot answer the check, the
-request is refused with `502`. This applies to every mode of `/compose/up`
-(apply, `dry_run`, `materialize_only`). The name of the default branch is looked
-up once per process; its head is read for every request.
+branch (the branch head or one of its ancestors). A tag that does not exist or a
+commit that is not on the default branch is refused with `400`. If GitHub cannot
+be reached or gives no usable answer (rate limiting included), the request is
+refused with `502` and nothing is changed; the same goes for reading the compose
+file. This applies to every mode of `/compose/up` (apply, `dry_run`,
+`materialize_only`). The name of the default branch is looked up once per
+process; its head is read for every request. A full commit SHA (40 lowercase hex
+characters) takes one GitHub API request less than any other `tag`.
 
 **`file`:** a relative path of `/`-separated components made of `[A-Za-z0-9._-]`.
 No component may start with `.`, and the first component may not be one of the
@@ -112,6 +115,8 @@ Stop containers with `docker compose down`.
 
 `/compose/down` reads nothing from the repository: `tag` must resolve to a
 commit that is at least `MIN_TAG_AGE_HOURS` old, and is recorded with the action.
+A `tag` that does not exist is refused with `400`, and a failed GitHub lookup
+with `502`.
 
 ### POST /compose/logs
 
@@ -769,10 +774,10 @@ docker run -d \
 | Code | Description |
 |------|-------------|
 | 200 | Success |
-| 400 | Bad request (tag not found, tag too recent, tag not on the default branch, invalid file name) |
+| 400 | Bad request (tag not found, tag too recent, tag not on the default branch, file not found, invalid file name) |
 | 401 | Unauthorized (missing or invalid token) |
 | 500 | Internal server error (git/docker command failed) |
-| 502 | GitHub could not confirm that the tag is on the default branch |
+| 502 | GitHub could not be reached or gave no usable answer (rate limiting included) |
 
 ## License
 
