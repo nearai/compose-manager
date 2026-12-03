@@ -12,7 +12,7 @@ use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -27,7 +27,7 @@ use tokio::{
     process::Command as AsyncCommand,
     sync::{Mutex, OnceCell, RwLock},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 mod env_overrides;
 mod launcher_restart;
@@ -1507,6 +1507,10 @@ const ACTION_LOG_RETENTION_DAYS: i64 = 7;
 /// attested, and, for each deployed record with a file, the `compose_up` that
 /// deployed it plus later `compose_up`/`compose_down` entries for that file
 /// (they can change what is running). Order of kept entries is preserved.
+///
+/// The caller chooses which deployed records to pass. `record_action` passes
+/// only records of projects that have live containers (see
+/// `select_anchor_records`); the report passes all of them.
 fn prune_actions(
     actions: &mut Vec<DeploymentAction>,
     now: Timestamp,
@@ -1564,6 +1568,63 @@ fn deployed_snapshot(state: &AppState) -> Vec<DeployedRecord> {
         .collect()
 }
 
+/// Current deployed record of every project, keyed by project name.
+fn deployed_snapshot_by_project(state: &AppState) -> BTreeMap<String, DeployedRecord> {
+    state
+        .deployed_projects
+        .read()
+        .expect("deployed_projects lock poisoned")
+        .iter()
+        .map(|(k, p)| (k.clone(), p.current.clone()))
+        .collect()
+}
+
+/// Parse `docker ps -a --format '{{.Label "com.docker.compose.project"}}\t{{.State}}'`
+/// output into the set of Compose projects with at least one container that is
+/// running, restarting or paused. Lines with an empty project label are ignored.
+fn parse_live_projects(out: &str) -> BTreeSet<String> {
+    out.lines()
+        .filter_map(|line| {
+            let (project, state) = line.split_once('\t')?;
+            let project = project.trim();
+            let state = state.trim();
+            (!project.is_empty() && matches!(state, "running" | "restarting" | "paused"))
+                .then(|| project.to_string())
+        })
+        .collect()
+}
+
+/// Compose projects that currently have a live container, or `None` when the
+/// docker command fails or times out.
+async fn live_compose_projects() -> Option<BTreeSet<String>> {
+    let out = docker_stdout(&[
+        "ps",
+        "-a",
+        "--format",
+        "{{.Label \"com.docker.compose.project\"}}\t{{.State}}",
+    ])
+    .await?;
+    Some(parse_live_projects(&out))
+}
+
+/// Pick the deployed records that may anchor old log entries. Only projects
+/// with live containers anchor. All records are used when the live set is
+/// unknown (docker failed) or contains none of the deployed projects (the
+/// containers may not be up yet).
+fn select_anchor_records(
+    deployed: &BTreeMap<String, DeployedRecord>,
+    live: Option<&BTreeSet<String>>,
+) -> Vec<DeployedRecord> {
+    match live {
+        Some(live) if deployed.keys().any(|k| live.contains(k)) => deployed
+            .iter()
+            .filter(|(k, _)| live.contains(*k))
+            .map(|(_, r)| r.clone())
+            .collect(),
+        _ => deployed.values().cloned().collect(),
+    }
+}
+
 /// The action list as served in the attestation report: a pruned copy of the
 /// stored log. Pure; takes no lock and never writes.
 fn report_actions(
@@ -1591,8 +1652,20 @@ fn attestation_binding(actions: &[DeploymentAction], nonce: &[u8; 32]) -> (Strin
 /// callers map this to a 500. Slack notification is fired separately by the
 /// caller, since streaming ops (compose up/down) only learn their outcome when
 /// the NDJSON stream terminates.
+///
+/// When pruning, anchors only come from projects with live containers. If
+/// docker cannot be queried, or none of the deployed projects is live, all
+/// deployed records anchor. Docker is queried before the actions lock is taken.
 async fn record_action(state: &Arc<AppState>, action: &DeploymentAction) -> Result<(), ()> {
-    let deployed = deployed_snapshot(state);
+    let by_project = deployed_snapshot_by_project(state);
+    let live = live_compose_projects().await;
+    let deployed = select_anchor_records(&by_project, live.as_ref());
+    debug!(
+        live_filter_known = live.is_some(),
+        deployed = by_project.len(),
+        anchored = deployed.len(),
+        "Selected action log anchors"
+    );
     let mut actions = state.actions.write().await;
     actions.push(action.clone());
     let removed = prune_actions(&mut actions, Timestamp::now(), &deployed);
@@ -7680,5 +7753,56 @@ Build cache usage: 0B
         assert_eq!(req.cache_volume.as_deref(), Some("v"));
         let req: EvictRequest = serde_json::from_str(r#"{"model":"a/b","target":"cache"}"#).unwrap();
         assert_eq!(req.target, EvictTarget::Cache);
+    }
+
+    #[test]
+    fn parse_live_projects_counts_live_states_only() {
+        let out = "web\trunning\ndb\trestarting\njobs\tpaused\nold\texited\nnew\tcreated\ndead1\tdead\n\t\trunning\n   \n\nweb\texited\n";
+        let live = parse_live_projects(out);
+        assert_eq!(live, set(&["web", "db", "jobs"]));
+        assert!(parse_live_projects("").is_empty());
+    }
+
+    fn deployed_map() -> BTreeMap<String, DeployedRecord> {
+        BTreeMap::from([
+            ("a".to_string(), rec(Some("a.yaml"), "c1")),
+            ("b".to_string(), rec(Some("b.yaml"), "c2")),
+        ])
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn select_anchor_records_fallbacks_and_filter() {
+        let d = deployed_map();
+        assert_eq!(select_anchor_records(&d, None).len(), 2);
+        assert_eq!(select_anchor_records(&d, Some(&set(&[]))).len(), 2);
+        assert_eq!(select_anchor_records(&d, Some(&set(&["other"]))).len(), 2);
+        let only_a = select_anchor_records(&d, Some(&set(&["a", "other"])));
+        assert_eq!(only_a, vec![rec(Some("a.yaml"), "c1")]);
+    }
+
+    #[test]
+    fn stopped_project_history_is_pruned_live_project_kept() {
+        let build = || {
+            vec![
+                up("2026-09-01T00:00:00+00:00", "a.yaml", "c1"),
+                up("2026-09-02T00:00:00+00:00", "b.yaml", "c2"),
+                act("2026-11-13T00:00:00+00:00", "recent"),
+            ]
+        };
+        let d = deployed_map();
+        // Both anchor: old entries stay.
+        let mut all = build();
+        let recs = select_anchor_records(&d, None);
+        assert_eq!(prune_actions(&mut all, fixed_now(), &recs), 0);
+        // Only "b" is live: project a's old entry is dropped.
+        let mut v = build();
+        let recs = select_anchor_records(&d, Some(&set(&["b"])));
+        assert_eq!(prune_actions(&mut v, fixed_now(), &recs), 1);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].file.as_deref(), Some("b.yaml"));
     }
 }
