@@ -9,6 +9,10 @@ on:
       confirm:
         description: 'Type "promote" to confirm promoting :staging to :prod and :latest'
         required: true
+      build_tag:
+        description: 'Optional immutable staging-YYYYMMDD-<sha7> tag to promote instead of the current :staging. It must exist on all three images.'
+        required: false
+        default: ''
 
 env:
   REGISTRY: docker.io
@@ -29,12 +33,17 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - name: Validate confirmation
+      - name: Validate inputs
         env:
           CONFIRM: ${{ inputs.confirm }}
+          BUILD_TAG: ${{ inputs.build_tag }}
         run: |
           if [ "$CONFIRM" != "promote" ]; then
             echo "Confirmation input must be exactly 'promote'" >&2
+            exit 1
+          fi
+          if [ -n "$BUILD_TAG" ] && ! [[ "$BUILD_TAG" =~ ^staging-[0-9]{8}-[0-9a-f]{7}$ ]]; then
+            echo "build_tag must be empty or match staging-YYYYMMDD-<sha7> (lowercase hex)" >&2
             exit 1
           fi
 
@@ -54,8 +63,14 @@ jobs:
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
 
       - name: Resolve staging digests and source SHAs
+        env:
+          BUILD_TAG: ${{ inputs.build_tag }}
         run: |
           set -euo pipefail
+
+          # Source tag: the chosen immutable build, or the moving :staging tag.
+          SOURCE_TAG="${BUILD_TAG:-staging}"
+          echo "PROMOTE_SOURCE_TAG=${SOURCE_TAG}" >> "$GITHUB_ENV"
 
           resolve_image() {
             local env_prefix="$1"
@@ -64,16 +79,20 @@ jobs:
             local repo_name="${image_repo##*/}"
             local digest short_sha page_url page_count resp match
 
-            digest=$(skopeo inspect "docker://${image}:staging" | jq -r '.Digest')
+            digest=$(skopeo inspect "docker://${image}:${SOURCE_TAG}" | jq -r '.Digest')
             if [ -z "$digest" ] || [ "$digest" = "null" ]; then
-              echo "::error::Failed to resolve ${image}:staging"
+              echo "::error::Failed to resolve ${image}:${SOURCE_TAG}"
               exit 1
             fi
 
-            short_sha="unknown"
+            if [ -n "$BUILD_TAG" ]; then
+              short_sha="${BUILD_TAG##*-}"
+            else
+              short_sha="unknown"
+            fi
             page_url="https://hub.docker.com/v2/namespaces/${{ vars.DOCKER_REGISTRY_USER }}/repositories/${repo_name}/tags?page_size=100"
             page_count=0
-            while [ -n "$page_url" ] && [ "$page_url" != "null" ] && [ "$page_count" -lt 50 ]; do
+            while [ "$short_sha" = "unknown" ] && [ -n "$page_url" ] && [ "$page_url" != "null" ] && [ "$page_count" -lt 50 ]; do
               resp=$(curl -fsS --max-time 30 --retry 2 --retry-delay 2 "$page_url")
               match=$(echo "$resp" | jq -r --arg d "$digest" '.results[] | select(.digest==$d) | select(.name | test("^staging-[0-9]{8}-[0-9a-f]{7}$")) | .name' | head -n1)
               if [ -n "$match" ]; then
@@ -180,6 +199,8 @@ jobs:
           NOTES=$(cat <<EOF
           ## Production Promotion
 
+          Source: \`${PROMOTE_SOURCE_TAG}\`
+
           ### compose-manager
           - **Image**: \`${CM_IMAGE}:prod\`
           - **Stamped image**: \`${CM_PROD_STAMPED_REF}\`
@@ -215,6 +236,8 @@ jobs:
         run: |
           {
             echo "## Promotion: staging -> prod"
+            echo ""
+            echo "Source: \`${PROMOTE_SOURCE_TAG}\`"
             echo ""
             echo "### compose-manager"
             echo "- prod: \`${CM_IMAGE}:prod\`"

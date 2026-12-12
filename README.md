@@ -578,6 +578,10 @@ The configuration reads these environment variables, which the CVM compose must 
 `OTELCOL_MEMORY_LIMIT_MIB`, `OTELCOL_MEMORY_SPIKE_LIMIT_MIB`, `CVM_NAME`, `CVM_HOST`,
 `DD_HOSTNAME`, `ENV` and `CVM_HOSTMETRICS_ROOT_PATH`.
 
+`promote.yml` promotes the current `:staging` images by default. To promote an earlier build instead,
+set its optional `build_tag` input to the immutable `staging-YYYYMMDD-<sha7>` tag, which must exist on
+all three images; the cosign check against `build.yml` on `master` still runs.
+
 ### Required shape of the `otelcol-management` service
 
 The service in the CVM app-compose must take its image from a variable, carry no inline
