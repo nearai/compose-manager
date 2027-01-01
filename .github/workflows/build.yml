@@ -14,6 +14,9 @@ env:
   OTELCOL_IMAGE_REPOSITORY: ${{ vars.DOCKER_REGISTRY_USER }}/compose-manager-otelcol
   DASHBOARD_IMAGE_REPOSITORY: ${{ vars.DOCKER_REGISTRY_USER }}/compose-manager-dashboard
 
+permissions:
+  contents: read
+
 jobs:
   reproducible-docker-image:
     name: Reproducible Docker Image

@@ -8,7 +8,7 @@ name: Promote compose-manager only
 # with the collector image.
 
 permissions:
-  contents: write
+  contents: read
 
 on:
   workflow_dispatch:
